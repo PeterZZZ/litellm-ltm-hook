@@ -1,154 +1,302 @@
 # DEV — implementation notes for `memmachine_hook.py`
 
-These notes cover the current MemMachine hook in `litellm-ltm-hook`. They document details discovered during real-deployment debugging; future hooks may have different behavior and constraints. README points here instead of reproducing the content.
+These notes record what we learned while running the hook in real deployments. README points here and does not repeat them.
 
-## 1. Reasoning models return `content=null`
+The hook has two parts:
 
-Backend models like Qwen3.5-122B and Kimi-K3 are reasoning models. With a small `max_tokens`, the response's `choices[0].message.content` is `null` and the answer is in `reasoning_content`. The hook falls back to `reasoning_content` / `reasoning` when `content` is empty:
+- **The core**, `memmachine_hook.py`: who the person is, search, store, failures.
+- **One adapter per frontend**, in `memmachine_adapters/`: which requests make one turn. `claude_code.py` is for Claude Code; `openwebui.py` is for Open WebUI and every other client.
 
-```python
-assistant_text = _content_to_text(msg_content)
-if not assistant_text.strip():
-    reasoning = getattr(message, "reasoning_content", None) or ...
-    assistant_text = _content_to_text(reasoning)
+Sections 1, 4, 5 and 7 are about the Open WebUI adapter. Claude Code's adapter is described in its own file.
+
+One detail about loading: LiteLLM loads `memmachine_hook.py` by its file path, but does not register it under the name `memmachine_hook`. The adapters `import memmachine_hook`, so Python would load the file a second time, and there would be two cores. To prevent this, the core registers itself under that name before it loads the adapters (`default_adapters()`).
+
+## What a "turn" is
+
+A *turn* is the hook's word, not LiteLLM's. It means: the person asks once, and the model answers once, in the end. MemMachine-Platform #1561 uses the word the same way.
+
+LiteLLM only sees requests. Each request has its own `litellm_call_id`, and LiteLLM does not know which requests belong together. But one turn can take several requests. For example, in Claude Code, "what is in a.txt?" is:
+
+1. Request 1: the question. The model answers "I will read the file" and calls a tool.
+2. Request 2: the question plus the file's content. The model answers "a.txt says ...".
+
+The hook works per turn, not per request:
+
+- It searches memory once, on the turn's first request, and gives every request of the turn the same memory block.
+- It stores the question and the final answer once, when the turn is over. It does not store "I will read the file".
+
+### How the hook tells which requests make one turn
+
+The general rule works for every client. It looks at the request's last message (system messages do not count):
+
+- **The person's own text** starts a turn. The hook searches memory once, here.
+- **A tool result** continues the turn. The hook puts the same memory block back, without searching again.
+- **Only a notice** from the client (for example Claude Code's `<system-reminder>`) also continues the turn. Claude Code sends a background agent's report this way.
+- **The first reply that calls no tool** ends the turn. The hook stores the question and that reply.
+
+To know which open turn a request continues, the hook keys each turn by: the person, the LiteLLM key, Claude Code's session id (if sent), and a fingerprint (digest) of the conversation up to the person's last message. Every request of the same turn repeats that part of the conversation, so it has the same key. A new question changes it.
+
+A few cases follow from this:
+
+- If the client sends the same opening again (a retry), it continues the open turn. No second search.
+- If a tool result or a notice arrives and no turn is open (it ended, or the hook restarted), the request gets no memory and nothing is stored.
+- A regenerated reply, after the turn has ended, is a new turn.
+- A Responses request with `previous_response_id` carries no conversation, so it gets no memory.
+
+**Claude Code with hint headers.** When the developer sets `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`, Claude Code sends more, and the hook uses it:
+
+- A turn is all requests with the same `x-claude-code-prompt-id`.
+- Only requests with `x-claude-code-request-class: main` get memory. Subagents, titles and compaction get none.
+
+Without hint headers, Claude Code gets the general rule. The cost: a subagent's own conversation looks like the person's, so it is searched and stored as a turn of its own.
+
+**Background agents in Claude Code.** The Agent tool answers at once ("launched"). So the next reply calls no tool, although the work is not done. Later, the agent's report arrives as a notice, naming the tool call that launched it (`<tool-use-id>`). So:
+
+- A turn that launched an agent is held, not stored, until every agent it launched has reported.
+- The report, and the requests after it, join that turn. The turn is stored with the answer after the last report.
+- If an agent never reports, the turn is stored with its last reply once it has been idle for `MEMMACHINE_SESSION_IDLE` seconds.
+
+This follows MemMachine-Platform #1561 ("A turn").
+
+### Where a turn is kept
+
+A turn is plain data (`Turn`) in a *turn store* (`hook.store`). Today that is `LocalTurnStore`: the turns in this worker's memory. A store in Redis behind the same methods, so that every LiteLLM worker and replica sees the same turns, is a follow-up change.
+
+The store finds a turn by any of its keys (the turn rule's key, Claude Code's prompt-id keys) or by its id. It always hands out a copy. Each turn has a version number:
+
+- To change a turn, the hook reads a copy, changes it, and writes it back (`MemMachineHook._change`).
+- The store writes it only if the version is still the one that was read. Then the version goes up by one.
+- If another request wrote the turn in between, the write is refused. The hook reads the turn again and redoes the change, up to 20 times (then it logs `state` `conflict`).
+- Ending a turn is such a write too (`delete`). So only one request can end a turn, and only that request stores it.
+- Opening a turn writes it only if no turn is under its key yet. If one is (a retry of the same opening), the request joins that turn: one search per turn.
+
+What a search finds is written into the turn when the search ends: the block, whether it was served, and its binding. The worker that runs the search hands the block to its own requests directly, as it waits for the search.
+
+A reply whose turn is gone does nothing. For example, a request still waiting when its turn was swept: it counts as ended at the sweep, so its late reply is not stored (#1561, "Where LiteLLM runs several workers").
+
+What stays in each worker: `hook.calls` (LiteLLM's call id → the turn's id; a request's pre-call and its success callback run in the same process), the running search tasks, the stores being sent, and the "log once" sets.
+
+## 1. Reasoning models can return no answer
+
+Some backend models, such as Qwen3.5-122B and Kimi-K3, are reasoning models. They think first, then answer. Both count against `max_tokens`.
+
+If `max_tokens` is too small, the model runs out while it is still thinking. The response then has:
+
+- `choices[0].message.content`: `null`. There is no answer.
+- `choices[0].message.reasoning_content`: the thinking so far.
+
+The hook stores only the answer, never the thinking. So a turn like this is not stored at all. This follows MemMachine-Platform #1561, which stores the prompt and the reply as written.
+
+Before 2026-11-24, the Open WebUI adapter stored the thinking as if it were the answer. It no longer does.
+
+**What to do:** give reasoning models a large enough `max_tokens`, so they finish thinking and write the answer. Otherwise the turn is not remembered.
+
+## 2. The model name changes during the call
+
+The proxy config can give a model an alias (`model_group_alias`). For example, `memmachine-llm-medium` can point to `Qwen/Qwen3.5-122B-A10B-FP8`.
+
+LiteLLM replaces the alias with the real name after the pre-call hook and before the store hook. So the two hooks see different names in `model`:
+
+| Hook | `model` | Example |
+|------|---------|---------|
+| `async_pre_call_hook` | the name the client asked for | `memmachine-llm-medium` |
+| `async_log_success_event` | the real backend model | `Qwen/Qwen3.5-122B-A10B-FP8` |
+
+Only names that start with `memmachine-` get memory. So the hook checks the name before the call (`_in_scope()`), while it still has that prefix. A turn that starts there is stored, whatever name the store hook sees. If the hook needs the original name after the call, it reads `metadata.model_group` (`request_model()`).
+
+## 3. After the model call, LiteLLM gives less about the key
+
+LiteLLM tells the hook which virtual key a request used. But it does so in two different ways, before and after the model call.
+
+**Before the call** (`async_pre_call_hook`), the hook gets the whole key object, `user_api_key_dict` (a `UserAPIKeyAuth`). The hook can read `user_api_key_dict.user_email`, the key owner's email, and so on.
+
+**After the call** (`async_log_success_event`, where the hook stores), there is no such object. Instead, LiteLLM copies some of its fields, one by one, into `kwargs["litellm_params"]["metadata"]`, each with the prefix `user_api_key_`:
+
+```
+user_api_key_user_id = "alice"
+user_api_key_hash    = "88f3..."
+...
 ```
 
-**Operational note**: clients must pass enough `max_tokens` to let reasoning finish and the final content emerge. If reasoning is truncated mid-thought, `content` stays `null` and the stored "assistant answer" is just a reasoning fragment.
+So the hook decides who the person is only once, before the call, and keeps that with the turn. After the call, it does not decide again. It uses `user_api_key_hash` and LiteLLM's call id only to find the turn, and stores under the person it already found.
 
-## 2. `model_group_alias` resolves before the store hook runs
+This way, the store always goes to the same person the search was for. Section 9 says how the person is chosen.
 
-LiteLLM's router resolves `model_group_alias` **between** the pre-call hook and the store hook:
+## 4. Where the memory block goes
 
-| Hook | `model` value | Example |
-|------|---------------|---------|
-| `async_pre_call_hook` | original requested name | `memmachine-llm-medium` |
-| `async_log_success_event` | resolved backend name | `Qwen/Qwen3.5-122B-A10B-FP8` |
+The block is a `role: system` message, placed **right before the last user message**. Not at the front of the conversation.
 
-The prefix check in `_in_scope()` must use the **original** name or the store path would be silently skipped. The original name is preserved in `metadata.model_group`:
+Why: model servers such as vLLM cache the start of a prompt (the prefix) when it is the same as last time. The block changes every turn. At the front, it would change the whole prompt, and nothing could be cached. Right before the last user message, the earlier conversation stays the same and can still be cached.
 
-```python
-model_name = data.get("model_group") or data.get("model") or kwargs.get("model")
-```
+The three APIs keep the conversation in different places:
 
-## 3. Store hook gets auth info as flattened fields, not an object
+- Chat Completions (`/v1/chat/completions`) and Anthropic Messages (`/v1/messages`): `data["messages"]`.
+- Responses (`/v1/responses`): `data["input"]`, a string or a list of `{role, content}`.
 
-`async_pre_call_hook` receives `user_api_key_dict` (a `UserAPIKeyAuth` object) directly, so `getattr(user_api_key_dict, "user_email", None)` works. But `async_log_success_event` does **not** receive it — `kwargs`, `kwargs.litellm_params`, and `kwargs.litellm_params.metadata` all lack a `user_api_key_dict` key.
+The hook writes the block back to the same place it read the conversation from.
 
-Instead, LiteLLM flattens the auth info into individual fields inside `kwargs.litellm_params.metadata`:
+The client's own system prompt is not changed: Anthropic's `system` field and Responses' `instructions` field stay as they are. The block is a separate message in the conversation.
 
-```
-metadata keys: [..., 'user_api_key_user_id', ..., 'user_api_key_user_email',
-              'user_api_key_hash', ...]
-```
+Before the pre-call hook runs, LiteLLM converts Anthropic requests to the Chat Completions shape, but not Responses requests (section 7). The adapter turns a Responses `input` into a list of messages itself (`responses_messages()`). After that, the same code reads the conversation (`last_message()`, `_content_text()` in the core) on all three APIs.
 
-`_identity()` accepts the same authenticated email in either shape:
+## 5. The block is never sent back, so each new turn searches again
 
-```python
-getattr(user_api_key_dict, "user_email", None)  # pre-call path
-metadata.get("user_api_key_user_email")         # store path (flattened)
-```
+The block exists only in the request the hook sends to the model. The client gets only the answer. LiteLLM does not save the changed request. So the next request from the client has no block in its history, and the hook searches and adds a block again for the new turn.
 
-It deliberately ignores request headers/body metadata, virtual-key `user_id` as an identity source. Missing email raises instead of falling through to a shared `"default"` user. The email is slugified and that canonical value is used by `producer`, `produced_for`, and the default personal org.
+**The guard.** If a request already has a `<memory>` block in its history, the hook does not search and does not add another one. It still stores the turn. This is rare: it happens only when a client sends back a request the hook has already changed, for example a client that caches requests and sends one again.
 
-## 4. MemMachine API quirks (self-hosted, `/api/v2` prefix)
+## 6. Anthropic requests keep some fields elsewhere
 
-- Responses live under `body["content"]`, not at the top level.
-- `org_id` / `project_id` only accept letters, digits, `_`, `-`, `:`, and Unicode (CJK). No `@`, `.`, `/`, or other symbols. `producer` / `produced_for` could accept raw emails, but the hook intentionally uses the same slugified virtual-key email as its canonical user ID.
-- The hook deliberately omits `filter`: episodic memory is already isolated by the selected `org_id + project_id`, while `producer_id` records provenance inside that namespace. This preserves other participants' and assistant episodes in shared projects.
-- The hook also omits semantic `set_metadata`, so MemMachine v0.3.9 uses its default org-set + project-set search scope. A message is associated with org, project, and producer-based user sets, but semantic extraction runs only for categories configured on each set; the v0.3.9 defaults configure `profile_prompt` for project sets and no default categories for org/user sets.
-- Because no type-specific filter is needed, `episodic`, `semantic`, mixed, and all-type (`types:[]`) searches use the same single API call.
-- `POST /api/v2/memories/search` can return 500 on edge/empty queries. The test/cleanup tools use `POST /api/v2/memories/list` (paginated, no vector search) instead — more reliable for "fetch all" operations.
-- Self-hosted uses `/api/v2` prefix and has no top-level `user_id`/`agent_id` fields (the cloud `api.memmachine.ai` uses `/v2` and does — don't mix them up).
+Claude Code uses the Anthropic API (`/v1/messages`). On this API, LiteLLM puts two things in other fields than on the OpenAI API, after the model call:
 
-## 5. Injection placement (per route)
-
-On all three routes the memory block is injected the same way: a `role:system` message **immediately before the last user message**, not at the front. Putting it at the front would change the prompt prefix every turn and invalidate the vLLM prefix cache for the whole prompt.
-
-- **OpenAI Chat Completions** (`/v1/chat/completions`) and **Anthropic Messages** (`/v1/messages`): the list lives under `data["messages"]`.
-- **OpenAI Responses** (`/v1/responses`): the list lives under `data["input"]` (string or list of `{role, content}`). The hook writes back to the same key it read from.
-
-A client-supplied top-level `system` field (Anthropic) or `instructions` field (Responses) is left untouched — the memory block goes into the conversation list as a separate `role:system` entry, and LiteLLM passes both to the backend.
-
-LiteLLM normalizes Anthropic messages to OpenAI shape (content as string) and `/v1/responses` `input` (string or list of `{role, content}`) to `messages` *before* the pre-call hook runs, so `_last_user_index` / `_content_to_text` are shared across all three routes.
-
-## 6. Re-injection guard (and the per-turn "branch")
-
-The injected `<memory>` block is **ephemeral to a single request**. It is added to `data["messages"]` (OpenAI Chat / Anthropic) or `data["input"]` (OpenAI Responses) inside `async_pre_call_hook`, sent to the LLM, and then discarded — LiteLLM does not persist the modified request anywhere, and the client only receives the assistant's answer, not the `<memory>` block. So the next request from the client carries the **clean** history without any `<memory>` block, and the hook searches and injects fresh again. Each turn produces a temporary "branch" of the prompt that lives only until the LLM answer returns.
-
-This means **every turn re-searches and re-injects** under normal multi-turn flow. The re-injection guard in `async_pre_call_hook` (which skips re-injection if the incoming history already contains a `<memory>` block) only fires for an edge case: when the **client itself** sends back a history that already has a `<memory>` block (e.g. a client that caches the modified messages, or a replay of the same request). The guard's real job is to avoid *double* injection in that scenario — not to suppress per-turn re-search.
-
-(Note: the vLLM prefix-cache trade-off described by this guard only matters for that edge case. The main flow re-searches every turn; the cache impact is bounded because the `<memory>` block is inserted just before the last user message, so the prefix up to `[user1, assistant1, …]` is still cacheable.)
-
-## 7. Anthropic `/v1/messages` route quirks
-
-The Anthropic route (`call_type="anthropic_messages"`) needs two fallbacks beyond the OpenAI Chat route:
-
-- **Model name recovery**: `kwargs.litellm_params.metadata.model_group` is `None` on the Anthropic route. The original requested name lives in `litellm_params.litellm_metadata.model_group` (and also `litellm_params.proxy_server_request.body.model`). `async_log_success_event` checks them in that order before falling back to `kwargs.model` (the post-alias backend name).
-- **Auth fields**: `user_api_key_user_email` lives in `litellm_params.metadata` on the OpenAI route and in `litellm_params.litellm_metadata` on the Anthropic route. `_identity()` reads from `meta` = `{**litellm_metadata, **metadata}` so both routes work.
-
-## 8. Where LiteLLM's OpenAI-type normalization falls short
-
-LiteLLM's promise is that any client protocol gets normalized to the OpenAI Chat Completions shape, so a hook can read `messages`/`choices` once. That holds for Anthropic, but **the OpenAI Responses route (`/v1/responses`) is normalized less completely than Anthropic**, which is counter-intuitive. Two gaps remain, both specific to the Responses route.
-
-### Gap 1: request shape — `input` is not normalized to `messages` in `async_pre_call_hook`
-
-Verified by probing `data` shape in `async_pre_call_hook` across all three routes:
-
-| Route | pre_call `data` | store `kwargs` |
-|-------|-----------------|----------------|
-| `/v1/chat/completions` (`acompletion`) | `messages` (role=user, content=str) | `messages` |
-| `/v1/messages` (`anthropic_messages`) | `messages` (role=user, content=str) — normalized from Anthropic shape | `messages` |
-| `/v1/responses` (`aresponses`) | **`input`** (role=user, content=str) — **not normalized** | `messages` — normalized |
-
-In the **store** hook, all three routes arrive as `kwargs["messages"]` and the shared logic works. In the **pre-call** hook, Chat Completions and Anthropic already have `messages` (Anthropic got normalized), but Responses still carries `input` un-normalized. That asymmetry is the only reason `_responses_input_to_messages()` exists — it's a LiteLLM-side gap, not a protocol difference. (The hook also writes the injected `role:system` block back to whichever key it read from — `messages` or `input` — so the injection itself is uniform.)
-
-If LiteLLM normalized `/v1/responses` `input` → `messages` in `async_pre_call_hook` too (it already does so before the store hook), the hook could read `data["messages"]` uniformly and drop `_responses_input_to_messages()` along with the `is_responses` input-reading branch. Worth filing upstream.
-
-### Gap 2: response shape — `ResponsesAPIResponse` is not normalized to `choices[0].message.content`
-
-`response_obj` on the Responses route is a `ResponsesAPIResponse` with an `output` list (items typed `reasoning`, `message`, etc.), not a `ModelResponse` with `choices[0].message.content`. `_extract_responses_assistant_text()` walks `output`, skips `reasoning` items, and joins `content[].text` from `message` items. The Chat/Anthropic path keeps using `choices[0].message.content` (with the reasoning-content fallback from section 1).
-
-If LiteLLM normalized the Responses response into the same `choices[0].message.content` shape it already produces for Chat/Anthropic, the hook could drop the `is_responses` response-parsing branch and `_extract_responses_assistant_text()`.
-
-### Why the asymmetry?
-
-Anthropic is a *different* protocol that LiteLLM actively translates to OpenAI shape, so the translation is applied uniformly. The Responses API *is* OpenAI's own newer format, so LiteLLM appears to treat it more passively — it normalizes `input` only at the store-hook boundary and leaves the `ResponsesAPIResponse` mostly intact, perhaps to preserve Responses-specific fields (`reasoning`, tool calls, `previous_response_id`, etc.) that don't map cleanly onto `choices`. The net effect for the hook is that the Responses route needs two small shims (request normalization in pre-call, response extraction in store) that the Anthropic route does not.
-
-## 9. Failure policy
-
-Search runs before the LLM call, so client/request errors can still be returned to the caller. Store runs in `async_log_success_event` after the LLM response and therefore cannot change that response.
-
-| Failure | Search | Store |
+| What | OpenAI API | Anthropic API |
 |---|---|---|
-| 400/401/403/422 and other non-404/408/429 4xx | Fail-closed with the same status and a sanitized message | Detect and log; fail-open |
-| 404 | Treat as an empty/new namespace; fail-open | Detect and log; fail-open |
-| 408 or client timeout | Treat as temporary unavailability; fail-open | Detect and log; fail-open |
-| 429 | Treat as temporary unavailability; fail-open | Detect and log; fail-open |
-| timeout/transport/5xx | Log and fail-open | Detect and log; fail-open |
-| malformed/unexpected response | Log and fail-open | Log and fail-open |
+| The model name the client asked for | `metadata.model_group` | `litellm_metadata.model_group`, or the request body's `model` |
+| The key's fields (`user_api_key_hash`, ...; section 3) | `metadata` | `litellm_metadata` |
 
-LiteLLM 1.97.0 lets exceptions from `CustomLogger.async_pre_call_hook` propagate to its proxy request processor. That processor preserves the integer `status_code` attribute of a general exception when it constructs the OpenAI-compatible `ProxyException`. The hook therefore raises its dependency-free `MemMachineRequestError` for fail-closed search responses; importing FastAPI directly would break environments that install only LiteLLM core without proxy extras.
+All of these are under `kwargs["litellm_params"]`. The hook reads both places: `request_meta()` merges `litellm_metadata` and `metadata`, and `request_model()` falls back to the request body.
 
-Failure logs use the standard `memmachine_hook.errors` logger independently of `MEMMACHINE_DEBUG`. They contain only operation, category, status, org/project, request ID, and exception type; upstream response bodies, queries, authorization headers, and keys are not logged. Inline retries are intentionally omitted: search retries add user-facing latency, while reliable store retries need a future durable queue.
+## 7. LiteLLM converts Responses requests only part of the way
 
-## 10. Planned identity/Authz integration (deferred)
+LiteLLM converts other APIs to the Chat Completions shape, so a hook can read `messages` and `choices` the same way everywhere. It does this fully for the Anthropic API, but not for the Responses API (`/v1/responses`). We checked what each hook receives:
 
-The PoC currently derives the canonical user from the virtual-key owner email and accepts `x-memmachine-org` / `x-memmachine-project` as unverified namespace selectors. The raw MemMachine API has no authorization layer yet.
+| API | Pre-call hook gets | Store hook gets |
+|-----|--------------------|-----------------|
+| Chat Completions | `messages` | `messages` |
+| Anthropic Messages | `messages` (converted) | `messages` |
+| Responses | **`input`** (not converted) | `messages` (converted) |
 
-Deferred design items:
+So the adapter needs two extra pieces for the Responses API:
 
-- Reconsider a server-managed virtual-key metadata field such as `memmachine_username`. This would provide a GitHub-style handle independent of email; a user's default personal org would have the same handle. Until this is explicitly adopted, email remains the only identity source.
-- When MemMachine Authz exists, associate each LiteLLM virtual key with a MemMachine Authz credential. A direct metadata secret is acceptable only as an initial PoC; replace it with an opaque credential reference plus a protected secret store before production.
-- Route hook search/store calls through Authz, and restrict raw MemMachine API access to Authz. Authz must validate the associated credential against the requested org/project.
-- Define an Authz preflight contract if write permission must be reported before the LLM call. Without preflight, a store-time 401/403 can only be logged because the response has already been delivered.
-- Require Authz to use 401/403 for authentication/authorization failures. A 404 must mean an authorized but absent MemMachine namespace so the hook can safely treat it as empty memory.
+- **The request.** Before the call, it turns `input` into messages itself (`responses_messages()`).
+- **The answer.** A Responses answer is an `output` list, not `choices[0].message.content`. The list has `reasoning` items (the model's thinking) and `message` items (the answer). `read_reply()` in the core keeps only the text of the `message` items.
+
+If LiteLLM converted Responses requests and answers fully, both pieces could go. This could be reported to LiteLLM.
+
+## 8. Failure policy
+
+Memory never breaks a chat. If a search fails, or the hook has a bug, the request goes to the model unchanged. The person just gets no memory for that turn.
+
+The rules below follow MemMachine-Platform #1561 ("A client's contract" and "Recommendations for a client").
+
+### How the hook reads the platform's answer
+
+When the platform says no, it should say why, with a name. #1561 calls these *named refusals*. Examples: `project-not-granted`, `account-disabled`, `quota-exceeded`.
+
+The name begins the error's message. This is how MemMachine-Platform #1618, the implementation of #1561, answers:
+
+- a JSON error: `{"code": 409, "message": "binding-not-held: ..."}`;
+- or the same text as a plain-text body;
+- on a store, the message may first say `Add not sent to MemMachine: `, then the name.
+
+`refusal_of()` reads the word before the first `:`. If it is not one of #1561's names, the hook goes by the status code: 401 means `credential-refused`, and 403 is a refusal with no name. Anything else has no name.
+
+So `project-busy` (503) does not start the backoff, and `binding-not-held` (409) and `quota-exceeded` (429) are dropped, not retried.
+
+### What the hook does with each answer
+
+| The platform answers | Search | Store | Starts a backoff? |
+|---|---|---|---|
+| A refusal by name: `credential-refused`, `account-disabled`, `project-not-granted`, `role-not-allowed`, `binding-not-held`, `quota-exceeded` | No memory. Logged once per key, project and refusal. | Dropped. Not kept for later. | No |
+| `project-busy` (the project is being deleted) | No memory | Sent again at once | No |
+| 409 that says "resend in N seconds" | — | Sent again after N seconds | No |
+| 404 with no name | No memory. The project is just empty. | Kept in the dead-letter file | No |
+| Another 4xx with no name (400, 422, ...) | No memory | Kept in the dead-letter file. Not retried: the same request would fail again. | No |
+| 408 or 429 | No memory | Retried, then kept in the dead-letter file | No |
+| `unavailable`, a 5xx with no name, a timeout, or a connection error | No memory | Retried, then kept in the dead-letter file | **Yes** |
+
+Why a refused store is dropped and not kept: say Alice is not allowed in project `payroll` today, and an admin adds her tomorrow. If the hook kept today's store and sent it later, what she said while she was not allowed would end up in the project. #1561 forbids that.
+
+### The backoff
+
+A *backoff* is a pause. When the platform seems to be down, the hook stops calling it for a while, instead of making every chat wait for a timeout.
+
+- The first failure starts a pause of `MEMMACHINE_BACKOFF_BASE` seconds (default 5).
+- Each further failure in a row doubles the pause, up to `MEMMACHINE_BACKOFF_MAX` seconds (default 300).
+- During the pause, searches are skipped. The chat goes on without memory. The trace shows `outcome=backoff`.
+- When the pause ends, the hook lets exactly one request through to test the platform. This is the *probe*. If it works, the pause is over. If it fails, a longer pause starts.
+- A refusal by name never starts a pause. It means the platform is up and said no to one person.
+- A store that comes during a pause waits for it to end. If the store is never sent at all, it is dropped (`dropped_not_sent`).
+
+Each LiteLLM worker process has its own pause for now. Sharing it between workers is a follow-up change.
+
+#### A store's retries and the probe
+
+A store has `MEMMACHINE_STORE_RETRIES` retries (default 3) after its first try. Before each retry it waits the longer of two times:
+
+- its own retry gap: `MEMMACHINE_STORE_RETRY_DELAY` seconds (default 2), doubled at each retry (2, 4, 8);
+- what is left of the pause.
+
+Once the pause has ended, "what is left" is 0, even while another request is out as the probe. So the store also has to look at the probe:
+
+- **A retry that finds another request probing waits for the probe's outcome.** That wait does not use up a retry.
+  - The probe worked: the pause is over, and the store is sent at once.
+  - The probe failed: a longer pause has started. This retry counts as one in the pause (`category=backoff` in the log), and the next retry waits the new pause out.
+  - The probe was cancelled (no outcome): the pause has ended with no probe out, so this store becomes the probe.
+- **A retry that finds the pause still running** counts as used, as before. #1561 accepts this cost: a store that falls within a pause is not sent ("Recommendations for a client", Backoff).
+- The wait for a probe is capped at `PROBE_WAIT_MAX`, twice the longer of the search and store timeouts. It is only a safety net, since a probe reports by its own timeout. Past the cap, the retry counts as one in the pause.
+- **Searches never wait for a probe.** A search shares the person's request deadline, so it goes without memory instead.
+
+Why: before this change, a retry that found a probe out counted as used without waiting for it. A store could spend all its retries while a slow probe, for example another turn's store, was still out, and be dead-lettered although the platform had recovered. The unit tests showed it on LiteLLM 1.108.21, where the next request's search took the probe before the store's retry did (2026-12-03, in an end-to-end run). The tests now set up the probe directly (`TestBackoff`, `probe_out`), so they no longer depend on which request runs first.
+
+### Sending a store again: the Idempotency-Key
+
+Sometimes a store reaches the platform and is saved, but the answer is lost, for example on a timeout. The hook cannot tell whether it was saved. If it simply sends it again, the turn could be saved twice.
+
+The fix is an `Idempotency-Key`: a random ID the hook puts in the header of each store.
+
+- The hook makes the key when it first sends the store, and notes the time.
+- Every retry sends the same key and the same body.
+- The platform saves a key and its body only once, so a retry never makes a second copy.
+- The platform remembers a key for 24 hours. So the hook only sends a store again within 24 hours of the first send. After that, `replay` drops it.
+
+### The dead-letter and pending files
+
+- **The dead-letter file** (`MEMMACHINE_DEAD_LETTER`) holds stores that still failed after all retries, with their keys. It contains prompts and answers, so it is created with mode 0600. Run `python memmachine_hook.py replay` to send them again. Replay drops a store the platform refuses by name, one first sent more than 24 hours ago, and one written before the hook spoke #1561's interface (it has no `binding` field, and named the person another way).
+- **The pending file** (`<dead-letter>.pending`) holds stores that are not done yet: waiting for the turn to end, or being retried. LiteLLM does not run shutdown hooks when it stops, so this file is what saves them. At startup, the hook moves them into the dead-letter file.
+
+### What is logged
+
+Failures go to the `memmachine_hook.errors` logger. Each memory step (turn, search, store) also goes to the `memmachine_hook.trace` logger while `MEMMACHINE_TRACE` is on (the default). A log line has only ids: the operation, the category, the status, the person, the project and the request id. It never has prompts, answers, response bodies, keys or authorization headers.
+
+## 9. Whom a request is for
+
+The hook calls the platform as a *trusted gateway* (MemMachine-Platform #1561, "A trusted gateway"). It sends the platform's trusted-gateway key, and names the person by email in `X-MemMachine-User`. It also names the app in `X-MemMachine-Client` (#1618): the turn's client name, which is the name of the adapter that took the request (`Turn.client`, kept as `Pair.client` for stores, retries and replays). The platform counts retrievals under it, never treats it as identity, and drops a name that is not lowercase letters, digits, `_` and `-` within 32 bytes (counted under `trusted_gateway` then). `_http_headers()` builds every call's headers from the hook's own values, so the client's own `x-memmachine-client` only ever picks an adapter. A dead-letter record from before has a client name too; one without any is replayed without the header. The platform trusts the hook's word for who the person is, so the hook decides it only from LiteLLM's own records, in `request_identity()`, before the model call (section 3):
+
+- On Open WebUI's shared key (`MEMMACHINE_OPENWEBUI_KEYS`): the email in Open WebUI's signed token, `X-OpenWebUI-User-Jwt`, checked by `openwebui_user()` with `MEMMACHINE_OPENWEBUI_JWT_SECRET`: HS256 only (so never `alg: none`), issuer `open-webui`, `exp` required and not past (30 s leeway), an email required. No token: `no_openwebui_token`. A token that fails a check: `bad_openwebui_token`. Either way no memory call, logged once per key with what to fix. The plain `X-OpenWebUI-User-Email` header is never read. Open WebUI 0.10+ signs the token itself; before 0.10 the signer (`deploy/owui-signer/signer.py`) does, with the same claims. The hook refuses to start when `MEMMACHINE_OPENWEBUI_KEYS` is set without a secret of at least 32 bytes. This check is ours, on top of #1561 (which takes the plain header); the platform gets the same `X-MemMachine-User` either way.
+- On a key listed in `MEMMACHINE_NO_PERSON_KEYS`: no one.
+- On any other key: the key owner's email (`user_api_key_dict.user_email`).
+- No email: no one. The request gets no memory call. The hook never falls back to a shared identity.
+
+A key is matched by its alias or its hash. On a personal key, the hook ignores every header the client sends, Open WebUI's token and `X-OpenWebUI-User-Email` included, so a developer cannot name a colleague.
+
+**Which memory.** The request names no organization. By default it names no project either, so the turn uses the person's personal memory (#1561, "Which project a request uses": none in the first phase).
+
+Claude Code can name a team project, our addition to #1561's first phase:
+
+- The header is `x-memmachine-project: <the project's name>`, set in a repository's `.claude/settings.json` (README, "A team project, from Claude Code").
+- Only the Claude Code adapter reads it: `hook.project()`, which calls `requested_project()`.
+- The value is the project's name, percent-decoded (UTF-8) by `requested_project()`, and sent as `project_id`. #1842 made the platform find a project by its name and refuse its ID; before it, only the ID worked. The hook does not check which it is: the platform decides. It refuses only what can be no name (`bad_project`, logged once per key): over 255 characters, blank or not UTF-8 once decoded, or holding a control character, which could also forge a log line.
+- A rename between a turn's search and its store is safe: the binding names the project itself, so a store whose name now means another project is refused (`binding-not-held`) and dropped. A record kept from before #1842 names the project by its ID, so its replay is refused and dropped.
+- The project is fixed when the turn starts. It is kept in the turn (`Turn.project`), in what it stores (`Pair.project`), and in the dead-letter and pending files, so a resend goes to the same project. It is also part of the turn's key: the same conversation in another project is another turn.
+- The hook sends it as `project_id` in the body (`_project_fields()`), as #1618's API takes it.
+- The platform checks that the person belongs to the project. If not (`project-not-granted`), the turn gets no memory and is not stored. The hook does not fall back to personal memory: #1561 never mixes personal memory with a team's.
+
+**The binding** (#1561, "The binding"). A served search returns a binding, which the hook keeps with the turn and sends back with its store. If the person's memory was erased since the search, the platform refuses the store (`binding-not-held`). Both ways it is a `binding` field in the JSON body, as #1618's API has it: the search's answer carries it, and the store's body sends it back (`binding_of()`, `Pair.payload()`). A store that sent it anywhere else would be stored with no check.
+
+A turn is stored only if its search was served. A turn whose search was refused, failed or was skipped in a backoff has no binding, and is not stored (`not_stored_search_not_served` in the log). Two exceptions, for platforms from before #1561: a 404 to a search counts as served with nothing found, and a served search with no binding still lets the turn be stored (logged once as `no_binding`).
+
+What a turn keeps (its memory block) stays with the LiteLLM key it came on: a request on another key does not continue the turn.
+
+The key itself: `MEMMACHINE_API_KEY`, or `MEMMACHINE_API_KEY_FILE`, which the hook reads again whenever the file changes. So an admin can rotate the key without a restart: issue a new one, write it to the file, revoke the old one.
 
 ## Known limitations
 
-- **Claude Code user-message wrappers** — when `MEMMACHINE_CLAUDE_CODE_STRIP_SYSTEM_TAGS=1` (the default), requests with a `User-Agent` beginning `claude-cli/` have complete, line-leading paired XML-like blocks removed from the text used for memory search and storage. This is intentionally tag-name agnostic so Claude Code can add wrapper names without requiring a hook update. It does not mutate the prompt sent to the LLM, and it cannot distinguish an unwrapped synthetic request (such as an automatic recap) from a real user request.
-- **Semantic memory availability** — semantic memory is currently `[]` on this deployment, so its enabled behavior is covered by mocked tests. The hook intentionally accepts MemMachine's default org-set + project-set search scope; enabling org-level categories may surface semantic features derived from other projects in the same org.
-- **Episodic recall includes every producer in the namespace** — user, collaborator, and assistant episodes in the selected org/project are all eligible. `producer_id` remains stored for provenance and explicit administrative queries.
-- **Org/project selectors are not authorized yet** — `x-memmachine-org` and `x-memmachine-project` are accepted directly for PoC use. Do not treat this as a production isolation boundary until the planned Authz gateway validates access.
-- **Store path is async** — `async_log_success_event` runs after the response completes. If the LLM call fails, nothing is stored (intentional).
-- **Store failures are fail-open** — the hook calls `raise_for_status()` and logs MemMachine 4xx/5xx responses through the standard error logger, but the exception is swallowed because the LLM response has already completed. Durable retry/alerting and optional Authz write preflight remain deferred above.
-- **Streaming** — `async_log_success_event` is still called after streaming finishes. The pre-call injection is unaffected by streaming.
+- **Claude Code's wrapper tags.** Claude Code adds tags such as `<system-reminder>` to the person's message. Its adapter removes them from the text it searches with and stores. The prompt sent to the model is not changed.
+- **Semantic memory is off by default** (`MEMMACHINE_SEARCH_TYPES=episodic`). Its code is covered only by tests with a fake platform. If it is turned on, a search may find facts from the person's other projects.
+- **A search finds everything in the person's personal memory**: what they said and what the assistant answered, from every client.
+- **Team projects only from Claude Code, by a repository's header.** Open WebUI and other clients always use personal memory. How a request chooses a team project is still open in #1561 (the key, a model alias, or a header), so this may change.
+- **Stores happen after the answer.** If the model call fails, nothing is stored.
+- **A failed store never reaches the person.** The answer has already been sent. The hook retries the store and then keeps it in the dead-letter file (section 8). There is no alert yet.
+- **One LiteLLM worker for now.** The turns are in each worker's memory (`LocalTurnStore`), and so are the backoff and the pending file. With several workers or replicas, the requests of one turn can reach different workers: then the turn gets no memory part of the way and is often not stored. Sharing all of it through Redis and Postgres is a follow-up change.
+- **Streaming works.** The hook stores after the stream ends. Adding the block before the call is the same as without streaming.

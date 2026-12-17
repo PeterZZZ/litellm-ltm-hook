@@ -11,19 +11,25 @@ The setup, configuration, and behavior described below apply to the MemMachine h
 For requests handled by the MemMachine hook:
 
 - **Before** the LLM call: relevant memories for the current user are searched and injected as a `<memory>` system block — a `role:system` message inserted right before the last user message, on all three routes (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`).
-- **After** the response: the user's message and the assistant's reply are stored back to the selected MemMachine `(org, project)` namespace.
+- **After** the response: the user's message and the assistant's reply are stored back to the person's memory.
 
-Clients don't need to change — OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), and Anthropic Messages (`/v1/messages`) all work. The user's identity is the virtual key owner's email, or — for applications that reach LiteLLM through one shared virtual key — the verified email in Open WebUI's signed user token. Either way it is slugified for `producer`/`produced_for`. Requests identified by a virtual key may select a namespace with `x-memmachine-org` and `x-memmachine-project` (a token-identified request is refused if it sends them); otherwise the slugified user and `default` project are used.
+The hook is a core plus one adapter per frontend (`memmachine_adapters/`): the core finds whom a request is for, talks to the MemMachine Platform, and stores with retries; an adapter decides what a turn is for its frontend. A turn is one question and its final answer, which can take several requests (tool rounds): the hook searches once per turn and stores once per turn (DEV.md, "What a turn is"). **Claude Code** (`claude_code.py`) uses its prompt id when its hint headers are on, and holds a turn that launched a background agent until the agent reports. **Open WebUI and every other client** (`openwebui.py`) use the general rule. Memory never fails a request: a refused or failed search means no memory for that prompt; a failed store is retried and then kept in a dead-letter file for `python memmachine_hook.py replay` (one the platform refuses with 403 is dropped).
+
+Clients don't need to change: OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`) and Anthropic Messages (`/v1/messages`) all work. The hook talks only to the MemMachine Platform, as a *trusted gateway* (MemMachine-Platform #1561): it sends the platform's trusted-gateway key, and says whom each request is for by email. Every turn uses that person's personal memory. Nothing naming the person is stored in a message's `producer`, `produced_for` or metadata.
+
+> **About the `#` numbers.** The documents and code comments cite MemMachine-Platform pull requests: `#1561` is the design of the trusted-gateway interface, `#1618` is its implementation, and `#1842` made the platform find a team project by its name. That repository is MemVerge's and is not public, so what the hook needs from each is written out here and in `DEV.md`.
 
 ## Files
 
 | Path | Purpose |
 |------|---------|
-| `memmachine_hook.py` | MemMachine callback hook (single file, no deps beyond `httpx` + `litellm`) |
-| `test_hook.py` | Unit + live tests (httpx-mocked parsing/injection/store logic + direct MemMachine API) |
-| `test_e2e_store.py` | E2E: store path through the litellm proxy → MemMachine |
+| `memmachine_hook.py` | MemMachine callback hook: the core (identity, Platform client, search, store, retries, dead letters, trace). Its settings are listed below |
+| `memmachine_adapters/` | One adapter per frontend: `claude_code.py` (Claude Code), `openwebui.py` (Open WebUI and every other client) |
+| `test_hook.py`, `fixtures/` | Unit tests (httpx-mocked): both adapters, identity, refusals, retries, replay; recorded Claude Code traffic |
 | `test_e2e_recall.py` | E2E: 2-turn recall through the litellm proxy → MemMachine |
-| `tools/cleanup_memories.py` | Utility: delete all episodic memories in a MemMachine project |
+| `tools/cleanup_memories.py` | Utility: delete all episodic memories in a MemMachine project, straight at MemMachine core by its `org_id` (from before #1561). It does not go through the platform (#1618), which is how the hook reaches memory |
+| `deploy/owui-signer/` | The signer beside an Open WebUI older than 0.10 ([Running the signer](#running-the-signer)) |
+| `deploy/env/` | Settings templates: `litellm.env.example` (LiteLLM with the hook), `owui-signer.env.example` (the signer) |
 | `DEV.md` | MemMachine hook implementation notes & known limitations |
 | `TESTS.md` | MemMachine hook test configuration and usage |
 
@@ -31,7 +37,9 @@ Clients don't need to change — OpenAI Chat Completions (`/v1/chat/completions`
 
 ### 1. Mount the hook into the LiteLLM container
 
-The hook file needs to be on the LiteLLM proxy's Python import path so the `callbacks` entry can import it. Standard pattern: mount it at `/app/memmachine_hook.py` (LiteLLM's working directory is `/app`).
+The hook file and the `memmachine_adapters/` folder need to be on the LiteLLM proxy's Python import path, side by side, so the `callbacks` entry can import them. Standard pattern: mount both under `/app` (LiteLLM's working directory).
+
+LiteLLM loads `memmachine_hook.py` by its file path, from the folder of its config file. The hook then imports `memmachine_adapters`, which Python finds only if that folder is on its path. If LiteLLM does not start in that folder, set `PYTHONPATH` to it (for example `PYTHONPATH=/app`). Without it the hook fails to load with `No module named 'memmachine_adapters'`.
 
 `docker-compose.yml` (snippet — keep your existing service config):
 ```yaml
@@ -39,6 +47,7 @@ services:
   litellm:
     volumes:
       - ./memmachine_hook.py:/app/memmachine_hook.py:ro
+      - ./memmachine_adapters:/app/memmachine_adapters:ro
       - ./config.yaml:/app/config.yaml:ro
     command:
       - "--config"
@@ -46,15 +55,13 @@ services:
       - "--port"
       - "4000"
     environment:
-      MEMMACHINE_BASE_URL: "http://memmachine.example.com"
-      MEMMACHINE_PROJECT_ID: "default"
-      MEMMACHINE_AGENT_ID: "litellm"
+      MEMMACHINE_BASE_URL: "https://memory.example.com"   # the platform's memmachine-gateway
+      MEMMACHINE_API_KEY: "mmtg-..."                      # the trusted-gateway key a platform admin issued
+      MEMMACHINE_OPENWEBUI_KEYS: "openwebui"              # Open WebUI's LiteLLM key (alias or hash)
       MEMMACHINE_TOP_K: "8"
-      MEMMACHINE_TIMEOUT: "5"
+      MEMMACHINE_TIMEOUT: "10"
       MEMMACHINE_SEARCH_TYPES: "episodic"
       MEMMACHINE_MODEL_PREFIX: "memmachine-"
-      MEMMACHINE_CLAUDE_CODE_STRIP_SYSTEM_TAGS: "1"
-      MEMMACHINE_DEBUG: "0"          # set "1" when debugging
 ```
 
 ### 2. Register the callback in `config.yaml`
@@ -88,164 +95,180 @@ docker compose up -d
 docker logs -f <litellm-container>   # look for "Initialized Callbacks" with MemMachineHook
 ```
 
+> **Run LiteLLM with one worker, as one instance, for now.** The hook keeps each turn in its worker's memory. With several workers or replicas, the requests of one turn can reach different workers, and the turn then gets no memory part of the way and is often not stored. Sharing turns through Redis and Postgres, for clusters, is a follow-up change (DEV.md, "Where a turn is kept").
+
 ## Environment variables
+
+Every setting the hook reads. A `.env` next to `memmachine_hook.py` is read too; the real environment wins. Names in brackets are older names, still read when the main name is unset.
 
 | Var | Default | Notes |
 |-----|---------|-------|
-| `MEMMACHINE_BASE_URL` | — (required, no default) | MemMachine server URL. Must be set in `.env` or the real environment; the hook refuses to start without it. |
-| `MEMMACHINE_API_KEY` | (none) | Only for deployments requiring auth; leave empty for the default self-hosted setup |
-| `MEMMACHINE_PROJECT_ID` | `default` | Default project when `x-memmachine-project` is absent |
-| `MEMMACHINE_AGENT_ID` | `litellm` | Used as `producer` for assistant utterances |
+| `MEMMACHINE_BASE_URL` | — (required, no default) | The MemMachine Platform's URL. Must be set in `.env` or the real environment; the hook refuses to start without it. |
+| `MEMMACHINE_API_KEY` | — (required, or the file below) | The trusted-gateway key a platform admin issued to this LiteLLM (it starts `mmtg-`). The hook refuses to start without it |
+| `MEMMACHINE_API_KEY_FILE` | (none) | A file holding the trusted-gateway key instead. The hook reads it again whenever it changes, so a key can be rotated without a restart: issue a new key, write it to the file, then revoke the old one |
+| `MEMMACHINE_OPENWEBUI_KEYS` | (none) | Open WebUI's shared LiteLLM key(s), comma-separated, each by its alias or its hash. A request on one is for the user named in Open WebUI's signed token (below) |
+| `MEMMACHINE_OPENWEBUI_JWT_SECRET` | — (required with `MEMMACHINE_OPENWEBUI_KEYS`) | The secret Open WebUI signs its user token with (Open WebUI's `FORWARD_USER_INFO_HEADER_JWT_SECRET`, or the signer's beside an Open WebUI older than 0.10), at least 32 bytes. The hook checks each token with it. With `MEMMACHINE_OPENWEBUI_KEYS` set and this missing or shorter, the hook refuses to start |
+| `MEMMACHINE_NO_PERSON_KEYS` | (none) | Keys several people use (a team's, a job's), comma-separated by alias or hash. They get no memory, even if they have an owner email |
+| `MEMMACHINE_CA_CERT` | (system CAs) | The Platform's CA (PEM), to check its certificate against |
+| `MEMMACHINE_CLIENT_CERT`, `MEMMACHINE_CLIENT_KEY` | (none) | This LiteLLM's certificate and key (PEM), for a platform that requires mutual TLS. Both or neither; any of the three needs an `https://` `MEMMACHINE_BASE_URL`. (#1561 leaves a client certificate for the trusted gateway undesigned.) |
+| `MEMMACHINE_API_PREFIX` | `/v2` | The memory API's path. `/v2` is where MemMachine-Platform serves it (#1618) |
+| `MEMMACHINE_AGENT_ID` | (none) | The Open WebUI adapter's stored client name (`agent_id`, `client`, and `producer` of its answers). Unset: `openwebui` for a request on Open WebUI's key, `other` for any other client this adapter takes. The platform's console shows it as the producer. Set it only to keep an earlier name, such as `litellm` (the default before 2026-12-03). It changes only what is stored: `X-MemMachine-Client` still says `openwebui` or `other` |
+| `MEMMACHINE_BLOCK_MAX_CHARS` | `10000` | The memory block's size in characters, header included. Memories go in whole, in rank order; one that does not fit is left out (logged), never cut. |
+| `MEMMACHINE_CLAUDE_CODE_AGENT_ID` | `claude-code` | The Claude Code adapter's client name, stored with each turn (`agent_id`, `client`, and `producer` of its answers) and sent in `X-MemMachine-Client`. For the platform to count it, keep it to lowercase letters, digits, `_` and `-`, at most 32 bytes |
 | `MEMMACHINE_TOP_K` | `8` | Search result count |
-| `MEMMACHINE_TIMEOUT` | `5` | HTTP timeout (seconds) for MemMachine calls |
+| `MEMMACHINE_TIMEOUT` [`MEMMACHINE_SEARCH_TIMEOUT`] | `10` | Seconds a search may take before the prompt goes on without memory |
+| `MEMMACHINE_STORE_TIMEOUT` | `30` | Seconds one store attempt may take |
+| `MEMMACHINE_STORE_RETRIES`, `MEMMACHINE_STORE_RETRY_DELAY` | `3`, `2` | Attempts after the first, each with the same `Idempotency-Key`; seconds before the first retry, doubling. A retry that finds another request probing the platform waits for the probe's outcome without using up an attempt (DEV.md, "A store's retries and the probe") |
+| `MEMMACHINE_BACKOFF_BASE`, `MEMMACHINE_BACKOFF_MAX` | `5`, `300` | Seconds of the first backoff after the platform fails (it doubles with each failure in a row) and the longest; replaces `MEMMACHINE_BREAKER_*` |
 | `MEMMACHINE_MODELS` | (empty) | Optional comma-separated allowlist; empty = rely on prefix only |
 | `MEMMACHINE_MODEL_PREFIX` | `memmachine-` | Only model names with this prefix get the hook; empty string disables the check (applies to all models) |
-| `MEMMACHINE_SEARCH_TYPES` | `episodic` | `episodic`, `semantic`, or a comma-separated combination. `all`, `*`, empty, and `[]` request all types; unknown values fail at startup |
-| `MEMMACHINE_CLAUDE_CODE_STRIP_SYSTEM_TAGS` | `1` | For `User-Agent: claude-cli/...` requests, strip complete line-leading XML-like wrapper blocks from memory search/store text. Set to `0` to disable; the LLM request itself is never changed. |
-| `MEMMACHINE_DEBUG` | (off) | `1` enables verbose stderr diagnostics. Failures always use the standard logger regardless of this setting. |
-| `FORWARD_USER_INFO_HEADER_JWT_SECRET` | (none) | The secret Open WebUI signs its user token with — the same variable name Open WebUI uses, because it is the same secret. Unset leaves identity on the virtual key alone. Setting it requires PyJWT. |
-| `MEMMACHINE_FORWARDED_USER_JWT_HEADER` | `x-openwebui-user-jwt` | Header carrying that token |
-| `MEMMACHINE_FORWARDED_USER_JWT_ISSUER` | `open-webui` | The `iss` claim the token must carry |
-| `MEMMACHINE_FORWARDED_USER_JWT_LEEWAY` | `30` | Seconds of clock difference tolerated between Open WebUI and LiteLLM. `0` requires the two clocks to agree exactly |
+| `MEMMACHINE_SEARCH_TYPES` | `episodic` | `episodic`, `semantic`, or a comma-separated combination. `all`, `*`, empty, and `[]` request all types; unknown values fail at startup. Keep `episodic`: semantic search reads org-level sets, so it would cross the person's projects |
+| `MEMMACHINE_STORE_TYPES` | `episodic` | The same values, for stores. Semantic memory stays off: MemMachine adds org-level semantic sets to every project |
+| `MEMMACHINE_SESSION_IDLE` | `1800` | Seconds before an idle turn is stored and forgotten |
+| `MEMMACHINE_REQUEST_MAX` | `600` | Seconds a model request may keep its turn past idle |
+| `MEMMACHINE_MAX_SESSIONS` | `1000` | Turns held at once; the oldest is stored and dropped past it |
+| `MEMMACHINE_DEAD_LETTER` | `dead-letter.jsonl` next to the hook | Stores whose outcome is still unknown after their retries (prompts and answers, mode 0600), resent by `python memmachine_hook.py replay [path]`; `<path>.pending` holds stores not yet done, across a restart |
+| `MEMMACHINE_TRACE` | `1` | One line per memory step (turn, search, store) on stderr, ids only, with LiteLLM's request id, which the hook sends the Platform as `X-Request-Id` so its audit log joins on it |
 
-## How user identity works
+## The model's input limit
 
-`_identity()` accepts an email from one of two sources:
+Every model has a maximum input size, counted in tokens. The memory block makes the request bigger. So the hook adds the block only if the request, with the block, still fits.
 
-- the authenticated virtual key owner — `user_api_key_dict.user_email` in `async_pre_call_hook`, flattened `user_api_key_user_email` in `async_log_success_event`
-- the `email` claim of Open WebUI's signed user token, when `FORWARD_USER_INFO_HEADER_JWT_SECRET` is set and the request carries one
+The hook gets both numbers from LiteLLM:
 
-The body `user`, request `metadata.user_id`, `x-memmachine-user`, and virtual-key UUID are not identity fallbacks. An in-scope request without either source fails instead of sharing a `default` identity.
+- **The limit** is `max_input_tokens` from LiteLLM's model list. If LiteLLM does not know a model's limit, set it in the proxy config. You can also set a lower number there to leave some room:
 
-The email is slugified once and the result is the canonical MemMachine user used by `producer` and `produced_for`. It is also the default personal org:
+  ```yaml
+  model_list:
+    - model_name: my-model
+      litellm_params: {model: openai/my-model, api_base: http://...}
+      model_info: {max_input_tokens: 120000}
+  ```
+
+- **The size of the request** is LiteLLM's own token count.
+
+If the hook cannot check, it adds no memory. That happens when the model has no known limit, or when LiteLLM's token counting is off (`disable_token_counter`). Each case is logged with the model name, so the logs show which models need a limit: `no_input_limit`, `token_counting_off`, `token_count_failed`, `block_does_not_fit`.
+
+LiteLLM counts exactly only for models whose tokenizer it has. For other models the count is an estimate, so a request very close to the limit can still be refused by the provider.
+
+This follows MemMachine-Platform #1561 ("What the model is handed").
+
+## Whom a request is for
+
+The hook calls the platform as a *trusted gateway* (MemMachine-Platform #1561, "A trusted gateway" and "Whom a request is for"). The platform trusts it to say whom each request is for, so the hook decides that from LiteLLM's own records:
+
+- **A personal LiteLLM key** (Claude Code, aichat, any agent): the key owner's email, as LiteLLM records it (`user_email`). The key's owner must have one.
+- **Open WebUI's shared key** (listed in `MEMMACHINE_OPENWEBUI_KEYS`): the email in Open WebUI's **signed** user token, `X-OpenWebUI-User-Jwt`. The hook checks it with `MEMMACHINE_OPENWEBUI_JWT_SECRET`: signed with HS256 by that secret, issued by `open-webui`, not expired (30 s of clock difference allowed), with an email.
+  - Open WebUI 0.10 and later sign it themselves: set `ENABLE_FORWARD_USER_INFO_HEADERS=true` and `FORWARD_USER_INFO_HEADER_JWT_SECRET` in Open WebUI.
+  - Older ones, such as 0.6.5, send the user only in plain headers. Put the signer (`deploy/owui-signer/`) between Open WebUI and LiteLLM on Open WebUI's host: it signs the same token with the same secret ([Running the signer](#running-the-signer) below).
+  - The plain `X-OpenWebUI-User-Email` header is **never** trusted: whoever holds Open WebUI's key could write any email in it. A request without a token, or with one that fails a check, gets no memory call, and the hook logs `no_openwebui_token` or `bad_openwebui_token` once per key.
+  - This check is ours, on top of #1561, which takes the plain header. The platform sees no difference: it still gets the person's email in `X-MemMachine-User`.
+- **A key several people use** (listed in `MEMMACHINE_NO_PERSON_KEYS`), or a key with no owner email: no one. The request gets no memory call.
+
+A personal key cannot name anyone else: on a personal key, the hook ignores Open WebUI's headers, its token included, and every other header the client sends.
+
+Every call to the platform carries only:
 
 ```text
-virtual-key email = alice@example.com
-user_id           = alice_example_com
-org_id            = alice_example_com
-project_id        = default
+Authorization: Bearer <the trusted-gateway key>
+X-MemMachine-User: <the person's email>
+X-MemMachine-Client: <the app>               (claude-code, openwebui or other)
+X-Request-Id: <LiteLLM's call id>            (so the platform's request log can be joined)
+Idempotency-Key: <the store's key>           (stores only)
 ```
 
-The selected `org_id + project_id` is the episodic memory boundary. `producer` is
-provenance inside that namespace, not an additional isolation filter. Semantic
-searches use MemMachine's default org-set + project-set scope.
+`X-MemMachine-Client` names the app the turn came from (MemMachine-Platform #1618). The platform
+counts retrievals under it; without it, all of them count under `trusted_gateway`. The value is the
+name of the hook's adapter that took the request, so it comes from a fixed list:
+
+- `claude-code`: the Claude Code adapter (`MEMMACHINE_CLAUDE_CODE_AGENT_ID` changes it);
+- `openwebui`: the Open WebUI adapter, on Open WebUI's key;
+- `other`: any other client the Open WebUI adapter takes.
+
+The hook never passes on what the client itself sends in `x-memmachine-client`. That header only
+picks one of the adapters. If its value were passed on, each person could make up names and open
+usage rows of their own. The platform stores nothing of it with a memory.
+
+The body names no organization. It names no project either, so the turn uses the person's personal memory, unless Claude Code names a team project (below).
+
+**A team project, from Claude Code.** A repository can make Claude Code's turns use a team project instead of personal memory. Put this in the repository's `.claude/settings.json`:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_CUSTOM_HEADERS": "x-memmachine-client: claude-code\nx-memmachine-project: <the project's name>"
+  }
+}
+```
+
+- The value is the project's **name**, as the console shows it. Letter case does not matter. MemMachine-Platform takes the name since #1842 (merged 2026-12-16); a platform before that takes the project's ID instead, and the hook passes on either.
+- A header carries only plain ASCII safely. Write any other name, such as a Korean one, percent-encoded in UTF-8: `솔루션` is `%EC%86%94%EB%A3%A8%EC%85%98`. Spaces and punctuation can stay as they are, except a `%` followed by two hex digits: write that `%` as `%25`.
+- A value that can be no name (over 255 characters, blank or not UTF-8 once decoded, or with a control character) gets no memory, and the hook logs `bad_project` once per key.
+- After a project is renamed, change the name here too. Until then its turns get no memory (`project-not-granted`), or use another project of yours that now has the old name.
+- The repository's `ANTHROPIC_CUSTOM_HEADERS` replaces the developer's own, so keep the `x-memmachine-client` line in it too.
+- Claude Code reads the repository's settings only when started in the repository's root. A session started in a subdirectory sends no project, so it uses personal memory.
+- The person must belong to the project. If not, the platform refuses (`project-not-granted`): that turn gets no memory and is not stored. The hook never falls back to personal memory.
+- The hook sends it as `project_id` in the search and store bodies, as the platform's API takes it (MemMachine-Platform #1618, the implementation of #1561).
+- Only Claude Code's requests are read for it. Open WebUI and other clients always use personal memory.
+- #1561's first phase names no project at all. This is an addition: without the header, the hook does exactly what #1561's first phase says.
+
+**The binding.** Each search the platform serves returns a *binding*: it names the person's account and the state of their memory at that moment. The hook keeps it with the turn and sends it back in the store's body (`binding`). If the memory was erased in between, the platform refuses the store (`binding-not-held`), so nothing erased comes back. A turn whose search was not served (refused, failed, or skipped during a backoff) has no binding, and is not stored.
+
+**Refusals and failures.** A refusal, named as in #1561 (`account-disabled`, `quota-exceeded`, ...; the name begins the platform's error message), means no memory for that request, and a store it refuses is dropped, never kept for later. A platform that is down (a timeout, a 5xx, `unavailable`) starts a backoff: no calls for a while, then one probe. A store whose outcome is unknown is resent with the same `Idempotency-Key`, within 24 hours. DEV.md section 8 has the details.
+
+**What the customer must make sure of** (#1561, "The customer provides"): each key with an owner email is used by that owner alone; only LiteLLM's administrators can set a key owner's email; Open WebUI's key is held by Open WebUI alone; Open WebUI's accounts are all made by a sign-in through the customer's Keycloak, with the same email as there. Open WebUI's signing secret is held only by Open WebUI (or its signer) and this LiteLLM: with the token checked, Open WebUI's key alone no longer lets anyone name a user, but the key and the secret together do.
 
 Per-request controls:
 
-- `x-memmachine-org: <org>` — select another org; defaults to the slugified user
-- `x-memmachine-project: <project>` — select another project; defaults to `MEMMACHINE_PROJECT_ID`
-- `x-memmachine-disable: 1` — skip the hook for this request
+- `x-memmachine-disable: 1`: skip the hook for this request.
+- `x-memmachine-client: claude-code` or `openwebui`: the frontend naming itself, to LiteLLM. The hook uses that adapter (the turn rule), stores that adapter's client name with the turn, and sends the adapter's name to the platform in a header of the same name (above). The value the client sent never reaches the platform. Optional: without it, each adapter recognises its own requests (Claude Code by its own headers; Open WebUI takes the rest, and is known by its key). Never identity.
+  This header is the hook's own, not part of MemMachine-Platform #1561, which needs nothing from a client but the request. Open WebUI v0.6.5 cannot send it: its connections carry no headers of their own. It is kept for clients that can.
 
-The hook currently accepts org/project selectors directly for PoC use. A future Authz gateway must authorize the virtual-key-associated MemMachine credential against the requested namespace before forwarding to the raw MemMachine API; see `DEV.md`.
+## Running the signer
 
-### Identity from Open WebUI
+Only for an Open WebUI older than 0.10, such as 0.6.5. The request goes: Open WebUI → signer → LiteLLM.
 
-Open WebUI reaches LiteLLM through a single shared virtual key, so the key names
-the application and cannot tell one person from the next. Open WebUI can sign a
-short-lived token describing the signed-in user and send it with every request:
+- **The signer runs beside Open WebUI**: on the same host, or as a second container in Open WebUI's Kubernetes pod (a *sidecar*; containers in one pod share `127.0.0.1`). It listens only on `127.0.0.1`, and it signs whatever user the plain headers name. So anything that can reach its port can name any user: only Open WebUI may reach it.
+- **LiteLLM can run anywhere**, for example as a cluster of its own. Set the signer's `SIGNER_UPSTREAM` to LiteLLM's address, and Open WebUI's `OPENAI_API_BASE_URLS` to the signer (`http://127.0.0.1:4012/v1`), not to LiteLLM.
+  - When LiteLLM is on another host, use HTTPS between the signer and LiteLLM: each request carries Open WebUI's LiteLLM key and the token. Not tested yet: the signer has no CA setting of its own.
+- **Two names, one value.** The secret has a different name on each side:
 
-```bash
-# in Open WebUI
-ENABLE_FORWARD_USER_INFO_HEADERS=true
-FORWARD_USER_INFO_HEADER_JWT_SECRET=<secret>
-# in LiteLLM, the same value
-FORWARD_USER_INFO_HEADER_JWT_SECRET=<secret>
-```
+  | Who | Setting | Does what |
+  |---|---|---|
+  | the signer | `FORWARD_USER_INFO_HEADER_JWT_SECRET` | signs the token. Open WebUI 0.10's own name, so the setting moves into Open WebUI unchanged after an upgrade |
+  | LiteLLM (every replica) | `MEMMACHINE_OPENWEBUI_JWT_SECRET` | checks the token |
 
-With the secret set, a request carrying a valid token is identified by the token
-rather than by the virtual key. The signature, the `iss` claim and the expiry are
-all checked, and `HS256` is pinned so a token declaring `alg: none` is refused. A
-token that is present but does not verify fails the request with **401**, on
-every route and even when the request would not have searched memory; it is
-never quietly downgraded to the shared key's identity. This applies to requests
-the hook acts on. A request it skips — `x-memmachine-disable: 1`, or a model
-outside `MEMMACHINE_MODEL_PREFIX` — is not inspected at all, so a bad token on
-one is neither rejected nor able to reach any memory. The store path runs after
-the model has answered, so the expiry is judged against the moment the request
-started rather than the moment the memory is written.
-
-On a request identified this way, `x-memmachine-org` and `x-memmachine-project`
-are refused with **401**, under the same rule as a bad token: even when the
-request would not have searched memory. The two rules belong together: behind a shared key the
-token is the only thing separating one person's memory from another's, and a
-header that re-points the namespace would undo exactly that. This is the
-namespace authorization the note above calls for, in the one case where the hook
-can decide it alone.
-
-On a request identified by a virtual key the selectors are unchanged, and are
-still **not authorized**: a key owned by `alice@example.com` can send
-`x-memmachine-org: bob_example_com` and read Bob's memories. That is the PoC
-behaviour the note above describes, and this change neither fixes nor worsens
-it — an authz gateway that knows which namespaces a credential may reach is
-still the answer. What this change does is stop the new identity path from
-inheriting the problem, which would otherwise make it pointless.
-
-#### What a deployment has to be true for this to isolate anyone
-
-**The email in the token decides whose memory is used**, and a token-identified
-user shares a namespace with a virtual-key user of the same address: both become
-`alice_example_com`. That is deliberate — it is what lets one person reach the
-same memory from Open WebUI and from a coding agent — but it means Open WebUI's
-account system is what the isolation rests on. Open WebUI must not let anyone
-register an address they do not own: single sign-on, or verified email, or
-signup disabled. With open unverified signup, anyone can register as a
-colleague's address and read their memories.
-
-The address is matched exactly, case included: `Alice@Example.com` and
-`alice@example.com` become different namespaces. For one person to share memory
-across clients, Open WebUI and the virtual key must hold the address in the same
-case. The hook does not fold case for you, because doing so would move existing
-virtual-key users with mixed-case addresses into new, empty namespaces.
-
-#### Two properties worth knowing
-
-`HS256` is symmetric: the same secret signs and verifies. Anyone who can read
-LiteLLM's environment can mint a token for any user, so this is a trust
-relationship between two services you operate, not a general-purpose
-authentication mechanism.
-
-A token is a bearer credential for that user's memory until it expires, and it
-travels as a request header, so it reaches anything LiteLLM passes request
-headers to — including logging callbacks such as Langfuse and spend logs. A
-token recovered from a log can be replayed for the rest of its lifetime
-(Open WebUI's default is five minutes), with any LiteLLM key, not only the one
-Open WebUI used. Keep the token lifetime short, and treat logs that capture
-request headers accordingly.
+  Put the same value in both. If they differ, every Open WebUI request gets no memory and the hook logs `bad_openwebui_token`. The chat itself still works.
+- **Who makes the secret: the customer**, once. For example `openssl rand -hex 32` (32 random bytes, written as 64 characters). Keep it in the customer's secret store (a Kubernetes Secret, Vault, ...) and give it to the signer and LiteLLM only. MemMachine's platform never needs it.
+  - Share this one value, never a whole file of secrets.
+- **Changing the secret.** Change both sides at the same time. Between the two changes, Open WebUI requests get no memory.
+- **After upgrading Open WebUI to 0.10 or later**: set `ENABLE_FORWARD_USER_INFO_HEADERS=true` and `FORWARD_USER_INFO_HEADER_JWT_SECRET` (the same value) in Open WebUI, point its `OPENAI_API_BASE_URLS` straight at LiteLLM, and remove the signer. Nothing changes in LiteLLM.
 
 ## Design notes
 
-Load-bearing implementation details (reasoning-model fallback, `model_group_alias` timing, flattened auth fields, MemMachine API quirks, injection placement, re-injection guard) and current limitations live in [`DEV.md`](./DEV.md). README keeps only what an operator needs to deploy and verify.
+Load-bearing implementation details (what a turn is, reasoning models, `model_group_alias` timing, flattened auth fields, injection placement, the re-injection guard, failures) and current limitations live in [`DEV.md`](./DEV.md). README keeps only what an operator needs to deploy and verify.
 
 ## Testing
 
 See [`TESTS.md`](./TESTS.md) for full env-var references and examples. Quick reference:
 
 ```bash
-# unit + live (requires MEMMACHINE_BASE_URL reachable)
-uv run pytest test_hook.py -v
-# unit only
-MEMMACHINE_LIVE=0 uv run pytest test_hook.py -v
-
-# e2e store path (needs litellm proxy + virtual key + MemMachine up)
-LITELLM_MASTER_KEY=sk-... LITELLM_TEST_VIRTUAL_KEY=sk-... \
-MEMMACHINE_TEST_EXPECTED_USER=alice@example.com \
-python3 test_e2e_store.py
+# unit (no MemMachine needed)
+uv run pytest test_hook.py -q
 
 # e2e 2-turn recall
 LITELLM_TEST_VIRTUAL_KEY=sk-... python3 test_e2e_recall.py
 
-# wipe all episodic memories in a project (paginated list → delete by uid)
+# wipe all episodic memories in a project, straight at MemMachine core (not through the platform)
 python3 tools/cleanup_memories.py            # --dry-run, --keep USER supported
 ```
-
-Note: `test_e2e_store.py` verifies storage via `POST /api/v2/memories/list` (not `/search`) — the search endpoint can 500 on edge queries, and list is more reliable for a "did it store?" check.
 
 ## Verifying the deployment
 
 After restart, sanity-check in order:
 
 1. **LiteLLM startup log** — `docker logs <litellm>` should show `Initialized Callbacks` containing a `memmachine_hook.MemMachineHook` instance, with no import errors.
-2. **2-turn recall** — send a fact, then ask a question that needs it:
+2. **2-turn recall** — on a key whose owner has an email in LiteLLM, send a fact, then ask a question that needs it:
    ```bash
    curl http://litellm.example.com/v1/chat/completions \
      -H "Authorization: Bearer <VIRTUAL_KEY>" -H "Content-Type: application/json" \
@@ -256,7 +279,7 @@ After restart, sanity-check in order:
      -d '{"model":"memmachine-llm-medium","messages":[{"role":"user","content":"What animal do I like?"}]}'
    ```
    The second response should mention cats.
-3. **Logs** — failures are emitted through the standard Python logger even when debug is off. Set `MEMMACHINE_DEBUG=1` temporarily for verbose hook traces such as `async_pre_call_hook`, `_in_scope`, `search ok`, and `store resolved`.
+3. **Logs** — failures are emitted through the standard Python logger even when debug is off. `MEMMACHINE_TRACE` (on by default) logs one line per memory step (turn, search, store) with LiteLLM's request id and the person's email, never keys, prompts or answers.
 
 ## References
 

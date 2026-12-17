@@ -12,9 +12,7 @@ license = { text = "Apache-2.0" }
 dependencies = [
     "httpx",
     "litellm",
-    "pytest",
-    # Verifying Open WebUI's signed user token. Only used when
-    # FORWARD_USER_INFO_HEADER_JWT_SECRET is set, but listed unconditionally so
-    # that turning the feature on is a config change and not an install.
+    # Open WebUI's signed user token (HS256), checked in memmachine_hook.openwebui_user.
     "pyjwt",
+    "pytest",
 ]
