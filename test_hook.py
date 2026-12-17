@@ -314,10 +314,24 @@ def agent_step(messages):
 
 async def call(hook, data, user="alice", team_id=None):
     """A request on user's key."""
+    headers = data.get("proxy_server_request", {}).get("headers", {})
+    LAST_CALL[(id(hook), user, headers.get("x-claude-code-session-id"),
+               headers.get("x-claude-code-prompt-id"))] = data.get("litellm_call_id")
     return await hook.async_pre_call_hook(FakeKey(user, team_id), None, data, "anthropic_messages")
 
 
+# The call id of each hook's latest request, by person and prompt id: answer() answers
+# that request unless told another, as LiteLLM gives a request's pre-call and its
+# success callback the same litellm_call_id.
+LAST_CALL: dict = {}
+
+
 async def answer(hook, *args, **kwargs):
+    if kwargs.get("cid") is None:
+        last = LAST_CALL.get((id(hook), kwargs.get("user", "alice"), kwargs.get("sid", "s1"),
+                              kwargs.get("pid", "p1")))
+        if last:
+            kwargs["cid"] = last
     await hook.async_log_success_event(*ok(*args, **kwargs), None, None)
 
 
@@ -627,7 +641,7 @@ class TestTrustedGateway:
         caplog.set_level(logging.INFO, logger="memmachine_hook.trace")
         self.turn(hook, "My secret prompt", "My secret answer")
         assert [(p, hdr.get("x-request-id")) for p, hdr, _ in seen] == \
-            [("/v2/memories/search", "call-1"), ("/v2/memories", "call-p1-answer")]
+            [("/v2/memories/search", "call-1"), ("/v2/memories", "call-1")]
         lines = [r.getMessage() for r in caplog.records if r.name == "memmachine_hook.trace"]
         assert [l.split()[2] for l in lines] == ["event=turn", "event=search", "event=store"]
         assert "request=call-1 user=alice@corp.com" in lines[0]
@@ -996,11 +1010,22 @@ class TestBackgroundAgent:
         assert len(mm.searches) == 1 and mm.stored_pairs() == [("Q", "A")] and memory_blocks(messages) == []
 
 
+async def open_turns(hook, user, sessions):
+    """A turn under way (a request sent, no reply yet) in each of these sessions."""
+    for sid in sessions:
+        await call(hook, req(prompt_msgs(f"Q {sid}"), sid=sid, cid=f"{user}-{sid}"), user=user)
+
+
+def session_of(hook, turn_id):
+    return next(t.session_id for t in hook._turns() if t.id == turn_id)
+
+
 class TestSessions:
     def test_idle_session_is_flushed_and_forgotten(self, hook, mm, clock):
         async def go():
             await call(hook, req(prompt_msgs("Q"), pid="p1"))
             await answer(hook, "", tool_calls=AGENT_CALL, pid="p1")
+            await call(hook, req(agent_step(prompt_msgs("Q")), pid="p1", cid="call-2"))
             await answer(hook, "A", pid="p1")    # held: the agent has not reported
             clock.now += h.SESSION_IDLE - 1
             await hook.sweep()
@@ -1033,8 +1058,9 @@ class TestSessions:
         async def go():
             await call(hook, req(prompt_msgs("Q")))
             await answer(hook, "", tool_calls=AGENT_CALL)
+            await call(hook, req(agent_step(prompt_msgs("Q")), cid="call-2"))
             await answer(hook, "A")                  # held: the agent has not reported
-            await call(hook, req(prompt_msgs("Q")))  # a request whose end never comes
+            await call(hook, req(prompt_msgs("Q"), cid="call-3"))  # a request whose end never comes
             clock.now += h.SESSION_IDLE + h.REQUEST_MAX - 1
             await hook.sweep()
             held = bool(hook.sessions)
@@ -1048,7 +1074,7 @@ class TestSessions:
     def test_failed_request_frees_its_turn(self, hook, clock):
         async def go():
             await call(hook, req(prompt_msgs("Q")))
-            kwargs, _ = ok("")
+            kwargs, _ = ok("", cid="call-1")
             await hook.async_log_failure_event(kwargs, None, None, None)
             clock.now += h.SESSION_IDLE + 1
             await hook.sweep()
@@ -1070,15 +1096,59 @@ class TestSessions:
 
         async def go():
             for sid in ("s1", "s2"):
-                await call(hook, req(prompt_msgs(f"Q {sid}"), sid=sid))
+                await call(hook, req(prompt_msgs(f"Q {sid}"), sid=sid, cid=f"{sid}-1"))
                 await answer(hook, "", tool_calls=AGENT_CALL, sid=sid)
+                await call(hook, req(agent_step(prompt_msgs(f"Q {sid}")), sid=sid, cid=f"{sid}-2"))
                 await answer(hook, f"A {sid}", sid=sid)               # held for the agent
-            await call(hook, req(tool_step(prompt_msgs("Q s1")), sid="s1"))   # s1 is now newest
-            await call(hook, req(prompt_msgs("Q s3"), sid="s3"))
+            await call(hook, req(tool_step(prompt_msgs("Q s1")), sid="s1", cid="s1-3"))   # s1 is now newest
+            await call(hook, req(prompt_msgs("Q s3"), sid="s3", cid="s3-1"))
             await drain(hook)
         run(go())
         assert mm.stored_pairs() == [("Q s2", "A s2")]
         assert [k[2] for k in hook.sessions] == ["s1", "s3"]
+
+    def test_a_persons_count_limit_drops_their_oldest_turn_not_anothers(self, hook, mm, monkeypatch, caplog):
+        monkeypatch.setattr(h, "MAX_SESSIONS_PER_PERSON", 2)
+
+        async def go():
+            await open_turns(hook, "bob", ["b1"])
+            await open_turns(hook, "alice", ["s1", "s2", "s3"])
+            return await hook.store.usage()
+        caplog.set_level(logging.WARNING, logger="memmachine_hook.errors")
+        rows = run(go())
+        assert [(person, session_of(hook, turn_id)) for turn_id, _, _, person in rows] == \
+            [("bob@corp.com", "b1"), ("alice@corp.com", "s2"), ("alice@corp.com", "s3")]
+        assert "category=dropped_for_limit limit='person'" in caplog.text
+
+    def test_a_persons_size_limit_counts_their_prompts(self, hook, monkeypatch):
+        monkeypatch.setattr(h, "MAX_STATE_BYTES_PER_PERSON", 30_000)
+
+        async def go():
+            await open_turns(hook, "alice", ["s1", "s2"])
+            await call(hook, req(prompt_msgs("x" * 28_000), sid="s3", cid="s3-1"))   # a pasted file
+            return await hook.store.usage()
+        assert [session_of(hook, r[0]) for r in run(go())] == ["s3"]
+
+    def test_the_sweep_keeps_a_keys_limit(self, hook, monkeypatch, caplog):
+        monkeypatch.setattr(h, "MAX_SESSIONS_PER_KEY", 2)
+
+        async def go():
+            await open_turns(hook, "alice", ["s1", "s2", "s3"])
+            before = len(await hook.store.usage())
+            await hook.sweep()
+            return before, [session_of(hook, r[0]) for r in await hook.store.usage()]
+        caplog.set_level(logging.WARNING, logger="memmachine_hook.errors")
+        assert run(go()) == (3, ["s2", "s3"])          # passed until the sweep
+        assert "limit='key'" in caplog.text
+
+    def test_the_sweep_keeps_the_total_size(self, hook, monkeypatch):
+        async def go():
+            await open_turns(hook, "alice", ["s1"])
+            await open_turns(hook, "bob", ["b1", "b2"])
+            monkeypatch.setattr(h, "MAX_STATE_BYTES", 2 * (await hook.store.usage())[0][1] + 10)
+            await hook.sweep()
+            return [session_of(hook, r[0]) for r in await hook.store.usage()]
+        assert run(go()) == ["b1", "b2"]
 
     def test_unsaved_pairs_survive_a_restart(self, hook, mm, tmp_path, clock, monkeypatch):
         mm.store_statuses = [429] * 10   # the flushed pair keeps retrying (no backoff)
@@ -1088,8 +1158,9 @@ class TestSessions:
         async def go():
             await call(hook, req(prompt_msgs("Q1"), pid="p1"))
             await answer(hook, "A1", pid="p1")
-            await call(hook, req(prompt_msgs("Q2"), pid="p2"))   # Q1 is now in flight
+            await call(hook, req(prompt_msgs("Q2"), pid="p2", cid="call-2"))   # Q1 is now in flight
             await answer(hook, "", tool_calls=AGENT_CALL, pid="p2")
+            await call(hook, req(agent_step(prompt_msgs("Q2")), pid="p2", cid="call-3"))
             await answer(hook, "A2", pid="p2")                    # Q2 is held: its agent has not reported
             await asyncio.sleep(0)
         run(go())
@@ -1124,71 +1195,141 @@ def plain_turn(user="alice@corp.com"):
     return h.Turn(user, "k1", "s1", "p1", "Q", 1000.0)
 
 
-class TestTurnStore:
-    """The in-memory store already works as a shared one must:
-    copies out, and a write only if the turn's version is the one read."""
+A, B = "alice@corp.com", "bob@corp.com"
+REDIS_URL = os.environ.get("MEMMACHINE_TEST_REDIS_URL", "")
 
-    def test_a_stale_write_is_refused(self):
+
+@pytest.fixture(params=["local", "redis"])
+def make_store(request):
+    """Makes a turn store of each kind, inside the test's event loop. The Redis one
+    (a real Redis: MEMMACHINE_TEST_REDIS_URL) gets keys of its own, deleted after."""
+    if request.param == "local":
+        yield h.LocalTurnStore
+        return
+    if not REDIS_URL:
+        pytest.skip("MEMMACHINE_TEST_REDIS_URL is not set")
+    prefix = f"hooktest-{os.urandom(4).hex()}"
+    yield lambda: h.RedisTurnStore(REDIS_URL, prefix=prefix, timeout=2.0, cluster=False, heartbeat=0)
+    delete_redis_keys(prefix)
+
+
+def delete_redis_keys(prefix):
+    import redis
+    client = redis.Redis.from_url(REDIS_URL)
+    keys = list(client.scan_iter(match=f"{prefix}:*", count=1000))
+    if keys:
+        client.delete(*keys)
+    client.close()
+
+
+class TestTurnStore:
+    """Both stores work as a shared one must: copies out, and a
+    write only if the turn's version is the one read."""
+
+    def test_a_stale_write_is_refused(self, make_store):
         async def go():
-            store = h.LocalTurnStore()
+            store = make_store()
             assert await store.create(plain_turn(), "key")
-            first, second = await store.get("key"), await store.get("key")
+            first, second = await store.get(A, "key"), await store.get(A, "key")
             first.answer = "A1"
             assert await store.save(first)
             second.answer = "A2"                     # read before the first write
             assert not await store.save(second)
             assert not await store.delete(second)
-            return (await store.get("key")).answer
+            return (await store.get(A, "key")).answer
         assert run(go()) == "A1"
 
-    def test_only_one_request_ends_a_turn(self):
+    def test_only_one_request_ends_a_turn(self, make_store):
         async def go():
-            store = h.LocalTurnStore()
+            store = make_store()
             await store.create(plain_turn(), "key")
-            first, second = await store.get("key"), await store.get("key")
-            return await store.delete(first), await store.delete(second), await store.get("key")
+            first, second = await store.get(A, "key"), await store.get(A, "key")
+            return await store.delete(first), await store.delete(second), await store.get(A, "key")
         assert run(go()) == (True, False, None)
 
-    def test_a_copy_is_not_the_stored_turn(self):
+    def test_a_copy_is_not_the_stored_turn(self, make_store):
         async def go():
-            store = h.LocalTurnStore()
+            store = make_store()
             await store.create(plain_turn(), "key")
-            turn = await store.get("key")
+            turn = await store.get(A, "key")
             turn.answer, turn.launches["t2"] = "A", False       # not saved
-            again = await store.get("key")
+            again = await store.get(A, "key")
             return again.answer, again.launches
         assert run(go()) == (None, {})
 
-    def test_a_key_stays_with_its_turn(self):
+    def test_a_key_stays_with_its_turn(self, make_store):
         async def go():
-            store = h.LocalTurnStore()
-            a, b = plain_turn(), plain_turn("bob@corp.com")
+            store = make_store()
+            a, b = plain_turn(), plain_turn(A)
             await store.create(a, "k1")
             await store.create(b, "k2")
             taken = (await store.alias(b.id, "k1"), await store.create(plain_turn(), "k1"))
-            assert await store.alias(a.id, "k3") and (await store.get("k3")).id == a.id
-            assert await store.delete(await store.get("k1"))
-            return taken, await store.get("k3"), (await store.get("k2")).id == b.id
+            assert await store.alias(a.id, "k3") and (await store.get(A, "k3")).id == a.id
+            assert await store.delete(await store.get(A, "k1"))
+            return taken, await store.get(A, "k3"), (await store.get(A, "k2")).id == b.id
         assert run(go()) == ((False, False), None, True)
+
+    def test_keys_are_the_persons_own(self, make_store):
+        """The same key under another person names nothing (a shared store keys each
+        person's turns apart)."""
+        if make_store is h.LocalTurnStore:
+            pytest.skip("the in-memory store's keys already name the person")
+
+        async def go():
+            store = make_store()
+            await store.create(plain_turn(), "key")
+            return await store.get(B, "key")
+        assert run(go()) is None
+
+    def test_what_a_turn_holds_comes_back(self, make_store):
+        async def go():
+            store = make_store()
+            turn = plain_turn()
+            turn.search_state, turn.block, turn.index = "done", "<memory>x</memory>", 2
+            turn.launches, turn.calls = {"t2": False}, {"c1": ["w1", 1001.5]}
+            await store.create(turn, "key")
+            got = await store.get(A, "key")
+            return (got.id == turn.id, got.version, got.block, got.index, got.launches, got.calls,
+                    got.in_flight)
+        assert run(go()) == (True, 1, "<memory>x</memory>", 2, {"t2": False}, {"c1": ["w1", 1001.5]}, 1)
+
+    def test_a_background_agent_finds_its_turn(self, make_store):
+        async def go():
+            store = make_store()
+            await store.create(plain_turn(), "key")
+            turn = await store.get(A, "key")
+            turn.launches["t2"] = False
+            assert await store.save(turn)
+            found = await store.by_launch(A, {"t9", "t2"})
+            other = await store.by_launch(B, {"t2"})
+            assert await store.delete(found)
+            return found.id == turn.id, other, await store.by_launch(A, {"t2"})
+        assert run(go()) == (True, None, None)
+
+    def test_the_least_recently_used_come_first(self, make_store):
+        async def go():
+            store = make_store()
+            store.TOUCH_EVERY = 0           # Redis's index: written on every use here
+            turns = [plain_turn() for _ in range(3)]
+            for i, turn in enumerate(turns):
+                await store.create(turn, f"k{i}")
+            first = await store.load(turns[0].id)
+            assert await store.save(first, touch=True)          # used again: now the most recent
+            oldest = await store.oldest(2)
+            return await store.count(), [t.id for t in oldest] == [turns[1].id, turns[2].id]
+        assert run(go()) == (3, True)
 
     def test_a_change_is_redone_when_another_request_wrote_first(self, hook):
         async def go():
             turn = plain_turn()
             await hook.store.create(turn, "key")
-            load, raced = hook.store.load, []
-
-            async def racing_load(turn_id):
-                got = await load(turn_id)
-                if not raced:                        # another worker writes in between
-                    raced.append(True)
-                    other = await load(turn_id)
-                    other.in_flight += 5
-                    assert await hook.store.save(other)
-                return got
-            hook.store.load = racing_load
-            await hook.attach(turn, "c1")
-            return (await load(turn.id)).in_flight
-        assert run(go()) == 6
+            stale = await hook.store.load(turn.id)
+            other = await hook.store.load(turn.id)              # another worker writes in between
+            other.calls.update({f"x{i}": ["w2", 1000.0] for i in range(5)})
+            assert await hook.store.save(other)
+            written = await hook.attach(stale, "c1")             # tried on the stale copy, then redone
+            return written.in_flight, (await hook.store.load(turn.id)).in_flight
+        assert run(go()) == (6, 6)
 
     def test_a_reply_after_its_turn_was_swept_changes_nothing(self, hook, mm, clock):
         """Its request counted as ended when the turn was swept (#1561): the late reply
@@ -2004,10 +2145,17 @@ class TestRecordedSession:
     def test_replay(self, hook, mm):
         rows = [json.loads(line) for line in (FIXTURES / "interactive-2.1.285.jsonl").open()]
 
+        def request_of(h_):
+            return (h_.get("x-claude-code-request-class"), h_.get("x-claude-code-session-id"),
+                    h_.get("x-claude-code-prompt-id", ""))
+
         async def go():
-            for row in rows:
+            waiting = {}                # each request's call id, by its headers, oldest first
+            for n, row in enumerate(rows):
                 if row["event"] == "pre_call":
-                    data = {"model": row["model"], "messages": row["messages"],
+                    cid = f"rec-{n}"
+                    waiting.setdefault(request_of(row["headers"]), []).append(cid)
+                    data = {"model": row["model"], "messages": row["messages"], "litellm_call_id": cid,
                             "proxy_server_request": {"headers": row["headers"]}}
                     await call(hook, data)
                 else:
@@ -2015,7 +2163,8 @@ class TestRecordedSession:
                     kwargs, response = ok(row["message"]["content"], tool_calls=row["message"]["tool_calls"],
                                           cls=h_.get("x-claude-code-request-class"),
                                           sid=h_["x-claude-code-session-id"],
-                                          pid=h_.get("x-claude-code-prompt-id", ""), model=row["model_group"])
+                                          pid=h_.get("x-claude-code-prompt-id", ""), model=row["model_group"],
+                                          cid=waiting[request_of(h_)].pop(0))
                     await hook.async_log_success_event(kwargs, response, None, None)
             await drain(hook)
         run(go())

@@ -22,6 +22,11 @@ The two LiteLLM callbacks:
   async_log_success_event  after the model call: keep the answer, and store
                            the turn when it is over
 
+Where the turns are kept (MEMMACHINE_STATE): this worker's memory (one LiteLLM
+worker), or Redis, shared by every worker and instance (DEV.md, "Where a turn is
+kept"); with Redis, the stores being sent and the dead letter are kept in
+LiteLLM's own Postgres (DEV.md, "Stores in Postgres").
+
 Only models whose name starts with `memmachine-` get memory. The hook talks
 only to the MemMachine Platform's memmachine-gateway, never to MemMachine
 itself, as a trusted gateway (MemMachine-Platform #1561): its trusted-gateway
@@ -49,6 +54,7 @@ import json
 import logging
 import os
 import re
+import socket
 import ssl
 import sys
 import time
@@ -57,6 +63,7 @@ import types
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Callable, Optional, Union
 from urllib.parse import unquote
@@ -228,10 +235,38 @@ SESSION_IDLE = _env_float("MEMMACHINE_SESSION_IDLE", 1800)
 # reported (the client gave up), the turn is swept this much later than idle.
 # 600 s is Claude Code's own request timeout.
 REQUEST_MAX = _env_float("MEMMACHINE_REQUEST_MAX", 600)
-MAX_SESSIONS = int(os.environ.get("MEMMACHINE_MAX_SESSIONS", "1000"))
 SWEEP_INTERVAL = max(1.0, min(60.0, SESSION_IDLE / 2))
 DEAD_LETTER = Path(os.environ.get("MEMMACHINE_DEAD_LETTER") or _HERE / "dead-letter.jsonl")
 TRACE = os.environ.get("MEMMACHINE_TRACE", "1") == "1"
+# Where the turns are kept (DEV.md, "Where a turn is kept"): "local", in this
+# worker's memory (one LiteLLM worker, as one instance), or "redis", shared by every
+# worker and instance (RedisTurnStore).
+STATE = os.environ.get("MEMMACHINE_STATE", "local").strip().lower() or "local"
+if STATE not in ("local", "redis"):
+    raise RuntimeError(f"MEMMACHINE_STATE is {STATE!r}: use local (one LiteLLM worker) or redis.")
+REDIS_URL = _setting("MEMMACHINE_REDIS_URL", default="redis://localhost:6379/0")
+REDIS_PREFIX = _setting("MEMMACHINE_REDIS_PREFIX", default="memmachine-hook").rstrip(":")
+REDIS_CLUSTER = os.environ.get("MEMMACHINE_REDIS_CLUSTER", "0") == "1"
+# How long one Redis call may take before the request goes on without memory.
+STATE_TIMEOUT = _env_float("MEMMACHINE_STATE_TIMEOUT", 0.25)
+# What the hook keeps of turns under way, bounded by count and by size, in total,
+# for each LiteLLM key and for each person (#1561, "Shared state"); past a bound
+# the oldest turns are stored (if they have an answer) and dropped. The defaults
+# are wide; with Redis they are for the whole cluster. The person's bound is kept
+# when a turn opens; all three by the sweep, so a key's or the total can be passed
+# for up to one sweep interval.
+_MB = 1024 * 1024
+MAX_SESSIONS = int(_setting("MEMMACHINE_MAX_SESSIONS", default="20000" if STATE == "redis" else "1000"))
+MAX_STATE_BYTES = int(_env_float("MEMMACHINE_MAX_STATE_MB", 1024 if STATE == "redis" else 256) * _MB)
+MAX_SESSIONS_PER_KEY = int(_setting("MEMMACHINE_MAX_SESSIONS_PER_KEY", default=str(max(1, MAX_SESSIONS // 2))))
+MAX_STATE_BYTES_PER_KEY = int(_env_float("MEMMACHINE_MAX_STATE_MB_PER_KEY", MAX_STATE_BYTES / 2 / _MB) * _MB)
+MAX_SESSIONS_PER_PERSON = int(_setting("MEMMACHINE_MAX_SESSIONS_PER_PERSON", default="50"))
+MAX_STATE_BYTES_PER_PERSON = int(_env_float("MEMMACHINE_MAX_STATE_MB_PER_PERSON", 20) * _MB)
+# With MEMMACHINE_STATE=redis, the stores being sent and the dead letter are kept in
+# LiteLLM's own Postgres, in this schema (PostgresPending), never LiteLLM's `public`.
+PG_SCHEMA = _setting("MEMMACHINE_POSTGRES_SCHEMA", default="memmachine_hook")
+if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", PG_SCHEMA):
+    raise RuntimeError(f"MEMMACHINE_POSTGRES_SCHEMA is {PG_SCHEMA!r}: use lower-case letters, digits and _.")
 
 _SEARCH_TYPE_VALUES = frozenset({"episodic", "semantic"})
 
@@ -759,24 +794,41 @@ class Turn:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     version: int = 0                               # set by the turn store; one more on each write
     search_state: str = ""                         # "": no search; "begun"; "done"
+    search_began: float = 0.0                      # when its search was begun (its lease starts)
     block: Optional[str] = None                    # the memory block its search gave, once done
     served: bool = False                           # its search was served: only then is it stored
     binding: str = ""                              # what its served search returned
     index: Optional[int] = None                    # where the person's message is: the block goes there
-    keys: list = field(default_factory=list)       # its keys in the turn store (kept by the store)
+    keys: list = field(default_factory=list)       # its keys in the in-memory store (kept by the store)
     launches: dict = field(default_factory=dict)   # background agents it started: tool-use id -> reported
     answer: Optional[str] = None                   # latest final answer
-    in_flight: int = 0                             # requests waiting on the model
+    # Its requests waiting on the model: LiteLLM's call id -> [the worker running
+    # it, when it began]. A reply is applied only while its call is here.
+    calls: dict = field(default_factory=dict)
     answer_request: str = ""                       # LiteLLM's id of the latest answer
     client: str = ""                               # the adapter's client name
     style: str = ""                                # the stored format (Pair.style)
     project: str = ""                              # the team project's name; "" = personal memory
 
-    def idle(self, now: float) -> bool:
+    @property
+    def in_flight(self) -> int:
+        """How many of its requests wait on the model."""
+        return len(self.calls)
+
+    def size(self) -> int:
+        """About what it takes to keep, in bytes, for the limits: its prompt, block
+        and answer, and the rest at a flat 1 KB."""
+        return 1024 + sum(len(text.encode("utf-8")) for text in (self.prompt, self.block, self.answer) if text)
+
+    def idle(self, now: float, alive: Optional[set] = None) -> bool:
         """True if the turn can be swept: nothing heard for SESSION_IDLE, and no
-        request still waiting on the model (unless it is past REQUEST_MAX)."""
+        request still waiting on the model (unless it is past REQUEST_MAX). A
+        request whose worker is gone (not in `alive`, when given) waits on nothing."""
         quiet = now - self.last_seen
-        return quiet > SESSION_IDLE and (self.in_flight == 0 or quiet > SESSION_IDLE + REQUEST_MAX)
+        if quiet <= SESSION_IDLE:
+            return False
+        running = [c for c in self.calls.values() if alive is None or c[0] in alive]
+        return not running or quiet > SESSION_IDLE + REQUEST_MAX
 
     def pair(self) -> Optional[Pair]:
         """What it stores, or None: no answer, or no served search (#1561, "The turn's
@@ -787,17 +839,24 @@ class Turn:
                     self.answer_request, self.client, self.style, self.binding, project=self.project)
 
     def copy(self) -> "Turn":
-        return replace(self, keys=list(self.keys), launches=dict(self.launches))
+        return replace(self, keys=list(self.keys), launches=dict(self.launches),
+                       calls={k: list(v) for k, v in self.calls.items()})
+
+
+class StateUnavailable(Exception):
+    """The shared turn store did not answer in time, or failed: the request goes on
+    without memory. RedisTurnStore logs the outage (`state`), not each request."""
 
 
 class LocalTurnStore:
     """The turns, in this worker's memory: for one LiteLLM worker, and the unit tests.
 
-    The interface a shared store (Redis) gives too.
-    A turn is found by any of its keys (the turn rule's key, Claude Code's prompt-id
-    keys) or by its id. Every method hands out copies; save() and delete() write
-    only if the turn's version is the one read, and say whether they did, so the
-    hook already works as it must when other workers change the same turn."""
+    RedisTurnStore gives the same interface, shared by every worker. A turn is found
+    by any of its keys (the turn rule's key, Claude Code's prompt-id keys) under its
+    person, or by its id. Every method hands out copies; save() and delete() write
+    only if the turn's version is the one read, and say whether they did."""
+
+    worker_id = "local"
 
     def __init__(self):
         self._turns: "OrderedDict[str, Turn]" = OrderedDict()   # by id, least recently used first
@@ -807,8 +866,8 @@ class LocalTurnStore:
         turn = self._turns.get(turn_id)
         return turn.copy() if turn is not None else None
 
-    async def get(self, key) -> Optional[Turn]:
-        """The turn under `key`, or None."""
+    async def get(self, person: str, key) -> Optional[Turn]:
+        """The turn of `person` under `key`, or None."""
         return self._copy(self._keys.get(key))
 
     async def load(self, turn_id: str) -> Optional[Turn]:
@@ -869,15 +928,724 @@ class LocalTurnStore:
                 return turn.copy()
         return None
 
-    async def turns(self) -> list:
-        """Every turn, least recently used first."""
-        return [turn.copy() for turn in self._turns.values()]
+    async def count(self) -> int:
+        return len(self._turns)
+
+    async def oldest(self, n: int) -> list:
+        """The n least recently used turns."""
+        return [turn.copy() for turn in list(self._turns.values())[:n]]
+
+    async def idle_candidates(self, before: float) -> list:
+        """The turns last used before `before` (the sweep checks each), least
+        recently used first."""
+        return [turn.copy() for turn in self._turns.values() if turn.last_seen <= before]
+
+    async def alive(self, worker_ids: set) -> set:
+        """Which of these workers still run: in one worker, all of them."""
+        return set(worker_ids)
+
+    async def load_many(self, turn_ids: list) -> list:
+        """The turns with these ids that are still here."""
+        return [turn for turn in (self._copy(i) for i in turn_ids) if turn is not None]
+
+    async def person_usage(self, person: str) -> dict:
+        """The person's turns: id -> size (Turn.size)."""
+        return {turn.id: turn.size() for turn in self._turns.values() if turn.user == person}
+
+    async def forget_usage(self, person: str, turn_ids: list) -> None:
+        """Turns the person's sizes name that are gone: none here."""
+
+    async def usage(self) -> list:
+        """Every turn, least recently used first: (id, size, key id, person)."""
+        return [(turn.id, turn.size(), turn.key_id, turn.user) for turn in self._turns.values()]
+
+    async def sweep_lock(self, seconds: float) -> bool:
+        """One worker: it always sweeps."""
+        return True
 
     def view(self) -> list:
         """The turns themselves, least recently used first, to read only: the pending
         file and tests. Only this store has it."""
         return list(self._turns.values())
 
+
+# ---------- the turns in Redis (MEMMACHINE_STATE=redis) ----------
+#
+# Each script touches only keys that carry one person's hash tag ({...}), so it
+# runs on Redis Cluster too. Time comes from Redis (TIME), not from the pods.
+
+_LUA_NOW = "local t = redis.call('TIME') local now = tonumber(t[1]) + tonumber(t[2]) / 1000000\n"
+
+_REDIS_SCRIPTS = {
+    # KEYS: the key, the turn, its key set, the person's turn sizes.
+    # ARGV: turn id, turn data, ttl, its size.
+    "create": """
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+redis.call('HSET', KEYS[2], 'v', 1, 'd', ARGV[2])
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+redis.call('SADD', KEYS[3], KEYS[1])
+redis.call('EXPIRE', KEYS[3], ARGV[3])
+redis.call('HSET', KEYS[4], ARGV[1], ARGV[4])
+redis.call('EXPIRE', KEYS[4], ARGV[3])
+return 1
+""",
+    # KEYS: the key. ARGV: the person's turn-key prefix. -> {version, data} or nil
+    "get": """
+local id = redis.call('GET', KEYS[1])
+if not id then return false end
+local r = redis.call('HMGET', ARGV[1] .. id, 'v', 'd')
+if not r[1] then return false end
+return {r[1], r[2]}
+""",
+    # KEYS: the key, the turn, its key set. ARGV: turn id, ttl.
+    "alias": """
+if redis.call('EXISTS', KEYS[2]) == 0 then return 0 end
+local cur = redis.call('GET', KEYS[1])
+if cur then if cur == ARGV[1] then return 1 end return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+redis.call('SADD', KEYS[3], KEYS[1])
+return 1
+""",
+    # KEYS: the turn, its key set, the person's turn sizes, then its background
+    # agents' keys. ARGV: the version read, the new data, ttl, turn id, its size.
+    "save": """
+local v = redis.call('HGET', KEYS[1], 'v')
+if (not v) or v ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[1], 'v', tonumber(v) + 1, 'd', ARGV[2])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('HSET', KEYS[3], ARGV[4], ARGV[5])
+redis.call('EXPIRE', KEYS[3], ARGV[3])
+for i = 4, #KEYS do
+  if redis.call('SET', KEYS[i], ARGV[4], 'NX', 'EX', ARGV[3]) then redis.call('SADD', KEYS[2], KEYS[i]) end
+end
+for _, k in ipairs(redis.call('SMEMBERS', KEYS[2])) do redis.call('EXPIRE', k, ARGV[3]) end
+redis.call('EXPIRE', KEYS[2], ARGV[3])
+return 1
+""",
+    # KEYS: the turn, its key set, the person's turn sizes. ARGV: the version read, turn id.
+    "delete": """
+local v = redis.call('HGET', KEYS[1], 'v')
+if (not v) or v ~= ARGV[1] then return 0 end
+for _, k in ipairs(redis.call('SMEMBERS', KEYS[2])) do
+  if redis.call('GET', k) == ARGV[2] then redis.call('DEL', k) end
+end
+redis.call('DEL', KEYS[1], KEYS[2])
+redis.call('HDEL', KEYS[3], ARGV[2])
+return 1
+""",
+    # KEYS: the sweep's lock. ARGV: this worker's id, the lock's life (ms). -> 1 if
+    # this worker sweeps this round (it holds the lock, or took it)
+    "sweep_lock": """
+local cur = redis.call('GET', KEYS[1])
+if cur and cur ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+return 1
+""",
+    # The backoff (RedisBackoff). KEYS: the backoff hash.
+    # ARGV: the caller's token, the probe's lease. -> 1 (go) or 0
+    "may_call": _LUA_NOW + """
+local f = tonumber(redis.call('HGET', KEYS[1], 'f') or '0')
+if f == 0 then return 1 end
+if now < tonumber(redis.call('HGET', KEYS[1], 'u') or '0') then return 0 end
+if now < tonumber(redis.call('HGET', KEYS[1], 'pe') or '0') then return 0 end
+redis.call('HSET', KEYS[1], 'p', ARGV[1], 'pe', tostring(now + tonumber(ARGV[2])))
+return 1
+""",
+    # ARGV: the caller's token, 1 if it failed so the backoff starts or lengthens,
+    # the backoff's base and maximum. -> {what happened, failures, seconds}
+    "called": _LUA_NOW + """
+if redis.call('HGET', KEYS[1], 'p') == ARGV[1] then redis.call('HDEL', KEYS[1], 'p', 'pe') end
+local f = tonumber(redis.call('HGET', KEYS[1], 'f') or '0')
+if ARGV[2] == '0' then
+  if f > 0 then redis.call('HSET', KEYS[1], 'f', 0, 'u', 0) return {'ended', f, '0'} end
+  return {'ok', 0, '0'}
+end
+f = f + 1
+local wait = math.min(tonumber(ARGV[3]) * 2 ^ (f - 1), tonumber(ARGV[4]))
+redis.call('HSET', KEYS[1], 'f', f, 'u', tostring(now + wait))
+if f == 1 then return {'started', f, tostring(wait)} end
+return {'extended', f, tostring(wait)}
+""",
+    # ARGV: the caller's token: its probe ends with no outcome.
+    "release": """
+if redis.call('HGET', KEYS[1], 'p') == ARGV[1] then redis.call('HDEL', KEYS[1], 'p', 'pe') end
+return 1
+""",
+    # -> {seconds the backoff has left, 1 if a probe is out}
+    "state": _LUA_NOW + """
+local f = tonumber(redis.call('HGET', KEYS[1], 'f') or '0')
+if f == 0 then return {'0', 0} end
+local left = math.max(0, tonumber(redis.call('HGET', KEYS[1], 'u') or '0') - now)
+local probe = 0
+if now < tonumber(redis.call('HGET', KEYS[1], 'pe') or '0') then probe = 1 end
+return {tostring(left), probe}
+""",
+}
+
+_TURN_FIELDS_NOT_KEPT = ("version", "keys")   # the version is the hash's own field; keys are the key set
+
+
+def _person_tag(person: str) -> str:
+    return hashlib.sha256(person.encode("utf-8")).hexdigest()[:16]
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, default=str).encode("utf-8")).hexdigest()[:32]
+
+
+class RedisTurnStore:
+    """The turns in Redis, shared by every LiteLLM worker and instance (DEV.md,
+    "Where a turn is kept"). The same interface as LocalTurnStore.
+
+    Keys (P is MEMMACHINE_REDIS_PREFIX; {tag} is a hash of the person, a Redis
+    Cluster hash tag, so one script can change all of a person's keys):
+      P:{tag}:t:<turn id>       hash: v (the version), d (the turn, JSON)
+      P:{tag}:s:<turn id>       set: the keys below that name the turn
+      P:{tag}:k:<digest>        a turn-rule or prompt-id key -> turn id
+      P:{tag}:l:<digest>        a background agent's tool-use id -> turn id
+      P:{tag}:p                 hash: the person's turn ids -> their sizes (the person's limits)
+      P:turns                   sorted set: turn ids by last use (the cap, the sweep)
+      P:meta                    hash: turn id -> [size, key id, person] (the sweep's limits)
+      P:sweep                   the worker sweeping this round (a lock that expires)
+      P:w:<worker id>           a worker's heartbeat (HEARTBEAT_TTL)
+      P:backoff                 hash: the shared backoff (RedisBackoff)
+    A turn's keys expire `ttl` after its last write, so Redis holds nothing for
+    long if the sweep does not run. A turn id starts with its person's tag.
+
+    Each call has STATE_TIMEOUT. A call that fails or is late raises
+    StateUnavailable; after PAUSE_AFTER failures in a row the store stops asking
+    Redis for PAUSE seconds. The outage is logged once, and its end."""
+
+    PAUSE_AFTER = 3
+    PAUSE = 5.0
+    HEARTBEAT_TTL = 30
+    # A turn's last use is written to the index at most this often by one worker:
+    # an older entry only makes the sweep check a turn early, and the cap is about
+    # memory, so a round trip per request is not worth it.
+    TOUCH_EVERY = 30.0
+
+    def __init__(self, url: str = "", prefix: str = "", timeout: float = 0.0, cluster: Optional[bool] = None,
+                 client=None, heartbeat: float = 10.0):
+        try:
+            import redis.asyncio as aioredis
+            from redis.exceptions import RedisError
+        except ImportError as exc:
+            raise RuntimeError("MEMMACHINE_STATE=redis needs the redis package (LiteLLM's image has it).") from exc
+        self._errors_caught = (asyncio.TimeoutError, RedisError, OSError)
+        self.prefix = (prefix or REDIS_PREFIX).rstrip(":")
+        self.timeout = timeout or STATE_TIMEOUT
+        self.heartbeat_interval = heartbeat      # seconds between heartbeats; 0: the caller sends them
+        self.ttl = int(SESSION_IDLE + REQUEST_MAX + 600)
+        if client is None:
+            options = dict(decode_responses=True, socket_connect_timeout=max(1.0, 4 * self.timeout),
+                           socket_timeout=max(1.0, 4 * self.timeout), health_check_interval=30)
+            cls = aioredis.RedisCluster if (REDIS_CLUSTER if cluster is None else cluster) else aioredis.Redis
+            client = cls.from_url(url or REDIS_URL, **options)
+        self.redis = client
+        self._scripts = {name: client.register_script(src) for name, src in _REDIS_SCRIPTS.items()}
+        self._failures = 0
+        self._paused_until = 0.0
+        self._offset = time.time() - time.monotonic()    # Redis's time minus this process's clock
+        self._worker = ""
+        self._pid = 0
+        self._touched: "OrderedDict[str, float]" = OrderedDict()   # turn id -> when this worker indexed it
+
+    # ----- the worker, its clock, Redis calls -----
+    @property
+    def worker_id(self) -> str:
+        """This worker's id: its host, its process, and a random part (a worker that
+        restarts with the same pid is another worker)."""
+        if self._pid != os.getpid():
+            self._pid = os.getpid()
+            self._worker = f"{socket.gethostname()}-{self._pid}-{uuid.uuid4().hex[:6]}"
+        return self._worker
+
+    def clock(self) -> float:
+        """Redis's time, as last measured (heartbeat), moved on by this process's
+        monotonic clock: every worker's turns are timed alike."""
+        return time.monotonic() + self._offset
+
+    async def _run(self, awaitable):
+        if self._paused_until:
+            if time.monotonic() < self._paused_until:
+                if asyncio.iscoroutine(awaitable):
+                    awaitable.close()
+                raise StateUnavailable("paused")
+        try:
+            result = await asyncio.wait_for(awaitable, timeout=self.timeout)
+        except self._errors_caught as exc:
+            self._failures += 1
+            if self._failures == 1:
+                _log_error("state", "unavailable", logging.ERROR, error_type=type(exc).__name__,
+                           hint="requests go on without memory while Redis does not answer")
+            if self._failures >= self.PAUSE_AFTER:
+                self._paused_until = time.monotonic() + self.PAUSE
+                if self._failures == self.PAUSE_AFTER:
+                    _log_error("state", "paused", logging.ERROR, seconds=self.PAUSE)
+            raise StateUnavailable(type(exc).__name__) from exc
+        if self._failures:
+            _log_error("state", "recovered", failures=self._failures)
+            self._failures, self._paused_until = 0, 0.0
+        return result
+
+    def _script(self, name: str, keys: list, args: list):
+        return self._scripts[name](keys=keys, args=args)
+
+    # ----- key names -----
+    def _base(self, tag: str) -> str:
+        return f"{self.prefix}:{{{tag}}}:"
+
+    def _turn_key(self, turn_id: str) -> str:
+        return self._base(turn_id.split(".", 1)[0]) + "t:" + turn_id
+
+    def _set_key(self, turn_id: str) -> str:
+        return self._base(turn_id.split(".", 1)[0]) + "s:" + turn_id
+
+    def _alias_key(self, person: str, key) -> str:
+        return self._base(_person_tag(person)) + "k:" + _digest(key)
+
+    def _launch_key(self, person: str, tool_use_id: str) -> str:
+        return self._base(_person_tag(person)) + "l:" + _digest(tool_use_id)
+
+    @property
+    def _index(self) -> str:
+        return f"{self.prefix}:turns"
+
+    def _worker_key(self, worker_id: str) -> str:
+        return f"{self.prefix}:w:{worker_id}"
+
+    def _person_key(self, person: str) -> str:
+        return self._base(_person_tag(person)) + "p"
+
+    @property
+    def _meta(self) -> str:
+        return f"{self.prefix}:meta"
+
+    # ----- turns in and out -----
+    @staticmethod
+    def _encode(turn: Turn) -> str:
+        data = {f.name: getattr(turn, f.name) for f in dataclass_fields(Turn) if f.name not in _TURN_FIELDS_NOT_KEPT}
+        return json.dumps(data, separators=(",", ":"))
+
+    @staticmethod
+    def _decode(version, data) -> Turn:
+        known = Turn.__dataclass_fields__
+        turn = Turn(**{k: v for k, v in json.loads(data).items() if k in known})
+        turn.version = int(version)
+        return turn
+
+    async def _touch(self, turn: Turn, only_existing: bool) -> None:
+        """Record the turn's last use in the index, and its size, key and person
+        for the sweep's limits (separate keys: the cap and the sweep read them, and
+        check each turn they find), unless this worker did so less than
+        TOUCH_EVERY ago."""
+        turn_id = turn.id
+        now = time.monotonic()
+        if only_existing and now - self._touched.get(turn_id, -self.TOUCH_EVERY) < self.TOUCH_EVERY:
+            return
+        self._touched[turn_id] = now
+        self._touched.move_to_end(turn_id)
+        while len(self._touched) > 4 * MAX_SESSIONS:
+            self._touched.popitem(last=False)
+        pipe = self.redis.pipeline(transaction=False)
+        pipe.zadd(self._index, {turn_id: self.clock()}, xx=only_existing)
+        pipe.hset(self._meta, turn_id, json.dumps([turn.size(), turn.key_id, turn.user]))
+        try:
+            await self._run(pipe.execute())
+        except StateUnavailable:
+            pass
+
+    async def _unindex(self, turn_ids: list) -> None:
+        if turn_ids:
+            pipe = self.redis.pipeline(transaction=False)
+            pipe.zrem(self._index, *turn_ids)
+            pipe.hdel(self._meta, *turn_ids)
+            try:
+                await self._run(pipe.execute())
+            except StateUnavailable:
+                pass
+
+    async def _load_many(self, turn_ids: list) -> list:
+        if not turn_ids:
+            return []
+        pipe = self.redis.pipeline(transaction=False)
+        for turn_id in turn_ids:
+            pipe.hmget(self._turn_key(turn_id), "v", "d")
+        rows = await self._run(pipe.execute())
+        turns = [self._decode(v, d) for v, d in rows if v is not None]
+        await self._unindex([i for i, (v, _) in zip(turn_ids, rows) if v is None])
+        return turns
+
+    # ----- the interface (LocalTurnStore's) -----
+    async def get(self, person: str, key) -> Optional[Turn]:
+        found = await self._run(self._script("get", [self._alias_key(person, key)],
+                                             [self._base(_person_tag(person)) + "t:"]))
+        return self._decode(*found) if found else None
+
+    async def load(self, turn_id: str) -> Optional[Turn]:
+        version, data = await self._run(self.redis.hmget(self._turn_key(turn_id), "v", "d"))
+        return self._decode(version, data) if version is not None else None
+
+    async def create(self, turn: Turn, key) -> bool:
+        if "." not in turn.id:
+            turn.id = f"{_person_tag(turn.user)}.{turn.id}"
+        turn.version, turn.keys = 1, []
+        created = await self._run(self._script(
+            "create", [self._alias_key(turn.user, key), self._turn_key(turn.id), self._set_key(turn.id),
+                       self._person_key(turn.user)],
+            [turn.id, self._encode(turn), self.ttl, turn.size()]))
+        if created:
+            await self._touch(turn, only_existing=False)
+        return bool(created)
+
+    async def alias(self, turn_id: str, key) -> bool:
+        turn = await self.load(turn_id)
+        if turn is None:
+            return False
+        return bool(await self._run(self._script(
+            "alias", [self._alias_key(turn.user, key), self._turn_key(turn_id), self._set_key(turn_id)],
+            [turn_id, self.ttl])))
+
+    async def save(self, turn: Turn, touch: bool = False) -> bool:
+        launches = [self._launch_key(turn.user, tool_use_id) for tool_use_id in turn.launches]
+        saved = await self._run(self._script(
+            "save", [self._turn_key(turn.id), self._set_key(turn.id), self._person_key(turn.user), *launches],
+            [str(turn.version), self._encode(turn), self.ttl, turn.id, turn.size()]))
+        if not saved:
+            return False
+        turn.version += 1
+        if touch:
+            await self._touch(turn, only_existing=True)
+        return True
+
+    async def delete(self, turn: Turn) -> bool:
+        deleted = await self._run(self._script(
+            "delete", [self._turn_key(turn.id), self._set_key(turn.id), self._person_key(turn.user)],
+            [str(turn.version), turn.id]))
+        if deleted:
+            await self._unindex([turn.id])
+        return bool(deleted)
+
+    async def by_launch(self, person: str, tool_use_ids: set) -> Optional[Turn]:
+        if not tool_use_ids:
+            return None
+        found = await self._run(self.redis.mget([self._launch_key(person, i) for i in sorted(tool_use_ids)]))
+        for turn_id in found:
+            if turn_id:
+                turn = await self.load(turn_id)
+                if turn is not None and turn.user == person:
+                    return turn
+        return None
+
+    async def count(self) -> int:
+        return int(await self._run(self.redis.zcard(self._index)))
+
+    async def oldest(self, n: int) -> list:
+        if n <= 0:
+            return []
+        return await self._load_many(await self._run(self.redis.zrange(self._index, 0, n - 1)))
+
+    async def idle_candidates(self, before: float, limit: int = 1000) -> list:
+        ids = await self._run(self.redis.zrangebyscore(self._index, "-inf", before, start=0, num=limit))
+        return await self._load_many(ids)
+
+    async def load_many(self, turn_ids: list) -> list:
+        return await self._load_many(list(turn_ids))
+
+    async def person_usage(self, person: str) -> dict:
+        """The person's turns: id -> size. May name a turn that has expired."""
+        found = await self._run(self.redis.hgetall(self._person_key(person)))
+        return {turn_id: int(size) for turn_id, size in found.items()}
+
+    async def forget_usage(self, person: str, turn_ids: list) -> None:
+        """Turns the person's sizes name that are gone (expired)."""
+        if turn_ids:
+            await self._run(self.redis.hdel(self._person_key(person), *turn_ids))
+
+    USAGE_CHUNK = 1000
+
+    async def usage(self) -> list:
+        """Every turn, least recently used first: (id, size, key id, person), from
+        the index and P:meta (whose entries can be up to TOUCH_EVERY old; a turn
+        with none counts by number only). Read USAGE_CHUNK entries a call, so no
+        one call holds Redis up: one HGETALL of 20,000 entries took 14 ms of Redis."""
+        ids, start = [], 0
+        while True:
+            chunk = await self._run(self.redis.zrange(self._index, start, start + self.USAGE_CHUNK - 1))
+            ids.extend(chunk)
+            if len(chunk) < self.USAGE_CHUNK:
+                break
+            start += self.USAGE_CHUNK
+        meta, cursor = {}, 0
+        while True:
+            cursor, chunk = await self._run(self.redis.hscan(self._meta, cursor, count=self.USAGE_CHUNK))
+            meta.update(chunk)
+            if not cursor:
+                break
+        rows = []
+        for i, turn_id in enumerate(ids):
+            if i % 2000 == 1999:
+                await asyncio.sleep(0)
+            try:
+                size, key_id, person = json.loads(meta[turn_id])
+            except (KeyError, ValueError, TypeError):
+                size, key_id, person = 0, "", ""
+            rows.append((turn_id, int(size), key_id, person))
+        return rows
+
+    async def sweep_lock(self, seconds: float) -> bool:
+        """True if this worker sweeps this round: one worker for the cluster. The
+        lock lapses after `seconds`, so a gone sweeper is replaced."""
+        return bool(await self._run(self._script(
+            "sweep_lock", [f"{self.prefix}:sweep"], [self.worker_id, max(1, int(seconds * 1000))])))
+
+    async def alive(self, worker_ids: set) -> set:
+        ids = sorted(worker_ids)
+        if not ids:
+            return set()
+        pipe = self.redis.pipeline(transaction=False)
+        for worker_id in ids:
+            pipe.exists(self._worker_key(worker_id))
+        found = await self._run(pipe.execute())
+        return {worker_id for worker_id, n in zip(ids, found) if n}
+
+    async def heartbeat(self) -> None:
+        """Say this worker runs (its calls count as waiting on the model while it
+        does), and measure Redis's time for clock()."""
+        before = time.monotonic()
+        pipe = self.redis.pipeline(transaction=False)
+        pipe.set(self._worker_key(self.worker_id), "1", ex=self.HEARTBEAT_TTL)
+        pipe.time()
+        _, (seconds, micros) = await self._run(pipe.execute())
+        self._offset = seconds + micros / 1e6 - (before + time.monotonic()) / 2
+
+    def backoff(self) -> "RedisBackoff":
+        return RedisBackoff(self)
+
+
+class RedisBackoff:
+    """The backoff, shared by every worker (#1561): one failure count, one end, and
+    one probe out at a time across the cluster. Each call that may go takes a token;
+    only the probe's token ends the probe. Logged by the worker that saw the change."""
+
+    def __init__(self, store: RedisTurnStore):
+        self.store = store
+        self.key = f"{store.prefix}:backoff"
+
+    async def may_call(self, token: str) -> bool:
+        return bool(await self.store._run(self.store._script("may_call", [self.key], [token, PROBE_WAIT_MAX])))
+
+    async def called(self, token: str, exc: Optional[Exception]) -> None:
+        failed = exc is not None and trips_backoff(exc)
+        what, failures, seconds = await self.store._run(self.store._script(
+            "called", [self.key], [token, 1 if failed else 0, BACKOFF_BASE, BACKOFF_MAX]))
+        if what == "ended":
+            _log_error("backoff", "ended", failures=int(failures), shared=True)
+        elif what in ("started", "extended"):
+            _log_error("backoff", what, failures=int(failures), seconds=float(seconds), shared=True)
+
+    async def release(self, token: str) -> None:
+        await self.store._run(self.store._script("release", [self.key], [token]))
+
+    async def state(self) -> tuple:
+        """(seconds the backoff has left, whether a probe is out)."""
+        left, probe = await self.store._run(self.store._script("state", [self.key], []))
+        return float(left), bool(probe)
+
+    async def await_probe(self, poll: float = 0.1) -> bool:
+        """Wait while another worker's probe is out: True once it reported (or
+        PROBE_WAIT_MAX passed), False if none was out."""
+        _, probe = await self.state()
+        if not probe:
+            return False
+        deadline = time.monotonic() + PROBE_WAIT_MAX
+        while probe and time.monotonic() < deadline:
+            await asyncio.sleep(poll)
+            _, probe = await self.state()
+        return True
+
+
+class PendingUnavailable(Exception):
+    """Postgres did not answer (or there is none): the caller goes on without it."""
+
+
+class PostgresPending:
+    """The stores being sent and the dead letter, in LiteLLM's own Postgres, shared
+    by every worker (MEMMACHINE_STATE=redis; DEV.md, "Stores in Postgres").
+
+    One row per store from its first send (when it gets its Idempotency-Key) in
+    S.pending, S being MEMMACHINE_POSTGRES_SCHEMA:
+      sending  its owner (a worker id) is sending it; the owner deletes the row
+               when the platform stored it or refused it by name. A row whose owner
+               is gone (no heartbeat in Redis), or that it has held past OWNER_MAX,
+               is taken over by another worker and resent with the same key and body.
+      dead     its retries are spent with its outcome unknown: the dead letter,
+               which `python memmachine_hook.py replay` resends.
+
+    Through LiteLLM's prisma_client, on the writer (`writer_db`), as raw SQL: the
+    hook adds no model to LiteLLM's Prisma schema. Times are Postgres's (`now()`).
+    Each call has TIMEOUT; one that fails raises PendingUnavailable, and after
+    PAUSE_AFTER failures in a row Postgres is left alone for PAUSE seconds. The
+    outage is logged once, and its end."""
+
+    TIMEOUT = 5.0
+    PAUSE_AFTER = 3
+    PAUSE = 30.0
+    # A row is left to its owner this long before anyone checks that its owner runs
+    # (longer than a heartbeat's TTL).
+    LAPSE_AFTER = 60.0
+    # The longest a running owner may keep a row: past it, its owner lost the store
+    # (a bug), and another worker resends it. Longer than any store's retries.
+    OWNER_MAX = 2 * 3600.0
+
+    def __init__(self, db=None, schema: str = "", worker: Callable = lambda: "local"):
+        self._db = db                  # query_raw / execute_raw; None: LiteLLM's prisma_client
+        self.schema = schema or PG_SCHEMA
+        self.table = f'"{self.schema}".pending'
+        self.worker = worker           # () -> this worker's id
+        self._ready = False
+        self._failures = 0
+        self._paused_until = 0.0
+
+    def _connection(self):
+        if self._db is not None:
+            return self._db
+        # LiteLLM's proxy connects it at startup, after loading this file: looked up
+        # on each call, as the proxy may also replace it when it reconnects.
+        proxy = sys.modules.get("litellm.proxy.proxy_server")
+        client = getattr(proxy, "prisma_client", None)
+        if client is None:
+            raise PendingUnavailable("no_database")
+        return getattr(client, "writer_db", None) or client.db
+
+    async def _setup(self, db) -> None:
+        """Make the schema and the table if they are not there (one worker at a time:
+        the advisory lock). A site whose database user may not create a schema makes
+        them beforehand (DEV.md, "Stores in Postgres")."""
+        found = await db.query_raw("SELECT to_regclass($1::text) IS NOT NULL AS present", f"{self.schema}.pending")
+        if not (found and found[0].get("present")):
+            await db.execute_raw(f"""DO $$ BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('memmachine_hook.setup'));
+  CREATE SCHEMA IF NOT EXISTS "{self.schema}";
+  CREATE TABLE IF NOT EXISTS {self.table} (
+    idempotency_key text PRIMARY KEY,
+    state text NOT NULL DEFAULT 'sending',
+    owner text NOT NULL,
+    claimed_at timestamptz NOT NULL DEFAULT now(),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    reason text,
+    pair jsonb NOT NULL);
+  CREATE INDEX IF NOT EXISTS pending_sending ON {self.table} (claimed_at) WHERE state = 'sending';
+END $$""")
+        self._ready = True
+
+    async def _run(self, method: str, sql: str, *args):
+        if self._paused_until and time.monotonic() < self._paused_until:
+            raise PendingUnavailable("paused")
+        try:
+            db = self._connection()
+            if not self._ready:
+                await asyncio.wait_for(self._setup(db), timeout=self.TIMEOUT)
+            result = await asyncio.wait_for(getattr(db, method)(sql, *args), timeout=self.TIMEOUT)
+        except Exception as exc:
+            self._failures += 1
+            reason = str(exc) if isinstance(exc, PendingUnavailable) else type(exc).__name__
+            if self._failures == 1:
+                _log_error("pending", "unavailable", logging.ERROR, error_type=reason,
+                           hint="stores are sent without a record a restart or another worker could resend")
+            if self._failures >= self.PAUSE_AFTER:
+                self._paused_until = time.monotonic() + self.PAUSE
+                if self._failures == self.PAUSE_AFTER:
+                    _log_error("pending", "paused", logging.ERROR, seconds=self.PAUSE)
+            raise PendingUnavailable(reason) from exc
+        if self._failures:
+            _log_error("pending", "recovered", failures=self._failures)
+            self._failures, self._paused_until = 0, 0.0
+        return result
+
+    @staticmethod
+    def _pair(text: str) -> "Pair":
+        record = json.loads(text)
+        return Pair(**{k: v for k, v in record.items() if k in Pair.__dataclass_fields__})
+
+    async def add(self, pair: "Pair") -> None:
+        """A store's first send: this worker owns it."""
+        await self._run("execute_raw",
+                        f"INSERT INTO {self.table} (idempotency_key, owner, pair) "
+                        "VALUES ($1::text, $2::text, $3::jsonb) ON CONFLICT (idempotency_key) DO NOTHING",
+                        pair.idempotency_key, self.worker(), json.dumps(pair.__dict__))
+
+    async def done(self, pair: "Pair") -> bool:
+        """Stored, or refused by name: forget the row, if this worker still owns it."""
+        return bool(await self._run("execute_raw",
+                                    f"DELETE FROM {self.table} WHERE idempotency_key = $1::text AND owner = $2::text",
+                                    pair.idempotency_key, self.worker()))
+
+    async def dead(self, pair: "Pair", reason: str, unrecorded: bool = False) -> bool:
+        """The retries are spent: this worker's row becomes dead letter. False if
+        another worker took the row over (it resends it, or has stored it and
+        deleted the row). `unrecorded`: the first send's row was never written
+        (Postgres failed then), so it is written now."""
+        if unrecorded:
+            return bool(await self._run(
+                "execute_raw",
+                f"INSERT INTO {self.table} AS p (idempotency_key, owner, pair, state, reason) "
+                "VALUES ($1::text, $2::text, $3::jsonb, 'dead', $4::text) ON CONFLICT (idempotency_key) "
+                "DO UPDATE SET state = 'dead', reason = EXCLUDED.reason, pair = EXCLUDED.pair, claimed_at = now() "
+                "WHERE p.owner = EXCLUDED.owner",
+                pair.idempotency_key, self.worker(), json.dumps(pair.__dict__), reason))
+        return bool(await self._run(
+            "execute_raw",
+            f"UPDATE {self.table} SET state = 'dead', reason = $3::text, pair = $4::jsonb, claimed_at = now() "
+            "WHERE idempotency_key = $1::text AND owner = $2::text",
+            pair.idempotency_key, self.worker(), reason, json.dumps(pair.__dict__)))
+
+    async def lapsed(self, limit: int = 50) -> list:
+        """Rows being sent whose owner has held them past LAPSE_AFTER: (key, owner,
+        seconds held), the oldest first."""
+        rows = await self._run(
+            "query_raw",
+            f"SELECT idempotency_key AS key, owner, extract(epoch FROM now() - claimed_at)::float8 AS held "
+            f"FROM {self.table} WHERE state = 'sending' AND claimed_at < now() - make_interval(secs => $1::float8) "
+            "ORDER BY claimed_at LIMIT $2::int",
+            self.LAPSE_AFTER, limit)
+        return [(r["key"], r["owner"], r["held"]) for r in rows]
+
+    async def take(self, key: str, owner: str) -> Optional["Pair"]:
+        """Take a lapsed row over from `owner`: its pair, or None if another worker
+        took it first (or it is gone)."""
+        rows = await self._run(
+            "query_raw",
+            f"UPDATE {self.table} SET owner = $3::text, claimed_at = now() "
+            "WHERE idempotency_key = $1::text AND owner = $2::text AND state = 'sending' RETURNING pair::text AS pair",
+            key, owner, self.worker())
+        return self._pair(rows[0]["pair"]) if rows else None
+
+    async def dead_letter(self, limit: int = 1000) -> list:
+        """The dead letter, oldest first: (reason, pair)."""
+        rows = await self._run(
+            "query_raw",
+            f"SELECT reason, pair::text AS pair FROM {self.table} WHERE state = 'dead' ORDER BY created_at LIMIT $1::int",
+            limit)
+        return [(r["reason"], self._pair(r["pair"])) for r in rows]
+
+    async def forget_dead(self, pair: "Pair") -> None:
+        """Replayed, or dropped by the replay: off the dead letter."""
+        await self._run("execute_raw", f"DELETE FROM {self.table} WHERE idempotency_key = $1::text AND state = 'dead'",
+                        pair.idempotency_key)
+
+    async def keep_dead(self, pair: "Pair", reason: str) -> None:
+        """The replay failed again: the row stays dead letter, with the pair it sent."""
+        await self._run("execute_raw",
+                        f"UPDATE {self.table} SET reason = $2::text, pair = $3::jsonb "
+                        "WHERE idempotency_key = $1::text AND state = 'dead'",
+                        pair.idempotency_key, reason, json.dumps(pair.__dict__))
+
+    async def counts(self) -> dict:
+        """Rows by state (tests, operators)."""
+        rows = await self._run("query_raw", f"SELECT state, count(*)::int AS n FROM {self.table} GROUP BY state")
+        return {r["state"]: r["n"] for r in rows}
 
 # ---------- the turn rule (MemMachine-Platform #1561, "A turn") ----------
 #
@@ -1115,9 +1883,9 @@ class Adapter:
 
 class MemMachineHook(CustomLogger):
     def __init__(self, *, transport=None, dead_letter: Path = DEAD_LETTER,
-                 sweep_interval: float = SWEEP_INTERVAL, clock=time.monotonic, adapters=None,
+                 sweep_interval: float = SWEEP_INTERVAL, clock=None, adapters=None,
                  model_limit: Optional[Callable] = None, count_tokens: Optional[Callable] = None,
-                 sleep=asyncio.sleep, store=None):
+                 sleep=asyncio.sleep, store=None, backoff=None, pending=None):
         super().__init__()
         # model -> (input limit or None, the model name LiteLLM's tokenizer should use);
         # (tokenizer model, request data, messages) -> tokens. Tests pass their own.
@@ -1128,15 +1896,34 @@ class MemMachineHook(CustomLogger):
         self.dead_letter = Path(dead_letter)
         self.pending = self.dead_letter.with_name(self.dead_letter.name + ".pending")
         self.sweep_interval = sweep_interval
-        self.clock = clock
         self.sleep = sleep                  # tests pass one that moves their clock
-        self.store = store if store is not None else LocalTurnStore()   # the turns
+        # The turns (MEMMACHINE_STATE): this worker's memory, or Redis, shared.
+        if store is None:
+            store = RedisTurnStore() if STATE == "redis" else LocalTurnStore()
+        self.store = store
+        # The shared backoff, with a shared store; None: this worker's own (below).
+        self.backoff = backoff if backoff is not None else (
+            store.backoff() if hasattr(store, "backoff") else None)
+        # The stores being sent and the dead letter: in Postgres with the shared store
+        # (PostgresPending); else this worker's pending file and dead-letter file.
+        if pending is None and STATE == "redis" and isinstance(store, RedisTurnStore):
+            pending = PostgresPending(worker=lambda: store.worker_id)
+        self.pending_rows = pending
+        self._unrecorded: set = set()       # keys of stores being sent whose row Postgres did not take
+        # Turns are timed by the store's clock where it has one (Redis's time), so
+        # every worker times them alike.
+        self.clock = clock or getattr(store, "clock", None) or time.monotonic
+        # How long a request waits for a search another worker runs, and how often
+        # it looks; past that the search counts as failed (#1561).
+        self.search_lease = SEARCH_TIMEOUT + 2.0
+        self.poll = 0.05
         self.stores: dict = {}              # in-flight store task -> Pair
         # LiteLLM call id -> its turn's id. In this worker only: a request's pre-call
         # and its success or failure callback run in the same process.
         self.calls: "OrderedDict[str, str]" = OrderedDict()
         self._searches: dict = {}           # turn id -> the search task this worker runs for it
         self._sweeper: Optional[asyncio.Task] = None
+        self._heartbeat: Optional[asyncio.Task] = None
         # The backoff (#1561): failures in a row, when it ends, whether its one
         # probe is out, and the event its outcome sets (stores wait on it).
         self._failures = 0
@@ -1153,6 +1940,9 @@ class MemMachineHook(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         try:
             await self._pre_call(user_api_key_dict, data, call_type)
+        except StateUnavailable:
+            # The shared store failed (logged there): no memory for this request.
+            _trace("turn", request=data.get("litellm_call_id"), outcome="state_unavailable")
         except Exception as exc:
             # A hook bug must not break the request. data is only changed by the
             # final insert in _pre_call, so it is still the client's request.
@@ -1220,15 +2010,18 @@ class MemMachineHook(CustomLogger):
         return Turn(ident.person, ident.key_id, session_id, prompt_id, prompt, now, client=client, **fields)
 
     # ---------- changing a turn ----------
-    async def _change(self, turn_id: str, change: Callable, touch: bool = False) -> tuple:
+    async def _change(self, turn_id: str, change: Callable, touch: bool = False,
+                      turn: Optional[Turn] = None) -> tuple:
         """Read the turn, change it with `change`, and write it back if no one wrote it
         since; else read it again and redo the change (a
         version on each turn). `change(turn)` returns SAVE, HELD (saved too), END
         (the turn is forgotten: only one request can end it, and that one stores
         it) or None (nothing to write). Returns (the turn as written, the action),
-        or (None, None) if the turn is gone."""
+        or (None, None) if the turn is gone. `turn`: a copy just read, tried first
+        (one read fewer)."""
         for _ in range(CHANGE_TRIES):
-            turn = await self.store.load(turn_id)
+            if turn is None:
+                turn = await self.store.load(turn_id)
             if turn is None:
                 return None, None
             action = change(turn)
@@ -1242,6 +2035,7 @@ class MemMachineHook(CustomLogger):
                 if action == END:
                     self._searches.pop(turn_id, None)
                 return turn, action
+            turn = None
         _log_error("state", "conflict", logging.ERROR, turn=turn_id, tries=CHANGE_TRIES)
         return None, None
 
@@ -1262,7 +2056,7 @@ class MemMachineHook(CustomLogger):
         # The key's hash too: what a turn keeps stays with the credential it came on
         # (#1561, "What the client keeps stays with its token").
         key = ("turn", ident.person, ident.key_id, project, session_key, conversation_digest(messages, at))
-        turn = await self.store.get(key)
+        turn = await self.store.get(ident.person, key)
         if turn is None:
             if kind != PERSON:
                 # A tool result or a notice whose turn is gone (ended, or its state
@@ -1276,33 +2070,42 @@ class MemMachineHook(CustomLogger):
                 return
         elif kind == NOTICE:
             await self.mark_reported(ident.person, reported_launches(messages[last]))
-        await self.attach(turn, call_id)
-        await self.inject(turn, messages, self.block_index(turn, messages), data, request_id=call_id)
+        turn = await self.attach(turn, call_id)
+        if turn is not None:
+            await self.inject(turn, messages, self.block_index(turn, messages), data, request_id=call_id)
 
     async def open_turn(self, turn: Turn, key, request_id, search: bool = True) -> Optional[Turn]:
         """Keep a new turn under `key` and start its search. If another request kept
         one under `key` first (a retry of the opening, on another worker), that turn
         is returned instead, and this one goes no further: one search per turn."""
         if search:
-            turn.search_state = "begun"     # recorded before the search is sent (#1561)
+            # Recorded before the search is sent (#1561); its lease starts now.
+            turn.search_state, turn.search_began = "begun", self.clock()
         if not await self.store.create(turn, key):
-            return await self.store.get(key)
+            return await self.store.get(turn.user, key)
         if search:
             self.start_search(turn, request_id)
+        await self._limit_person(turn)
         await self._enforce_cap()
         return turn
 
-    async def attach(self, turn: Turn, call_id) -> None:
-        """A request of the turn goes to the model: the turn is not idle while it runs."""
+    async def attach(self, turn: Turn, call_id) -> Optional[Turn]:
+        """A request of the turn goes to the model: its call is recorded in the turn,
+        with this worker, and the turn is not idle while it runs. Returns the turn
+        as written, or None if it is gone. `turn`: a copy just read (it is changed)."""
+        call = call_id or "unnamed-" + uuid.uuid4().hex
+
         def change(t):
-            t.in_flight += 1
-            t.last_seen = self.clock()
+            now = self.clock()
+            t.calls[call] = [self.store.worker_id, now]
+            t.last_seen = now
             return SAVE
-        await self._change(turn.id, change, touch=True)
-        if call_id:
+        written, _ = await self._change(turn.id, change, touch=True, turn=turn)
+        if written is not None and call_id:
             self.calls[call_id] = turn.id
             while len(self.calls) > MAX_SESSIONS * 4:
                 self.calls.popitem(last=False)
+        return written
 
     def block_index(self, turn: Turn, messages) -> Optional[int]:
         """Where the turn's block goes: before the person's message, where the turn's
@@ -1331,14 +2134,17 @@ class MemMachineHook(CustomLogger):
         return changed
 
     async def reply(self, turn_id: str, response_obj, request_id: str = "") -> None:
-        """A model call of the turn answered. A reply that calls a tool continues the
-        turn. The first one that calls none ends it and stores the prompt and that
-        reply, unless an agent the turn launched has not reported: then the turn is
-        held, and stored at the reply after the last report (or when idle)."""
+        """A model call of the turn answered (`request_id`: its LiteLLM call id). A
+        reply that calls a tool continues the turn. The first one that calls none
+        ends it and stores the prompt and that reply, unless an agent the turn
+        launched has not reported: then the turn is held, and stored at the reply
+        after the last report (or when idle). A call the turn no longer records
+        (its claim lapsed: the turn was swept and opened again, say) changes nothing."""
         text, calls = read_reply(response_obj)
 
         def change(t):
-            t.in_flight = max(0, t.in_flight - 1)
+            if not self._end_call(t, request_id):
+                return None
             t.last_seen = self.clock()
             for name, tool_use_id in calls:
                 if name in SUBAGENT_TOOLS and tool_use_id:
@@ -1355,13 +2161,27 @@ class MemMachineHook(CustomLogger):
             self._flush(turn)
             self._save_pending()
 
-    async def request_failed(self, turn_id: str) -> None:
+    async def request_failed(self, turn_id: str, request_id: str = "") -> None:
         """A model call of the turn failed: it is no longer running."""
         def change(t):
-            t.in_flight = max(0, t.in_flight - 1)
+            if not self._end_call(t, request_id):
+                return None
             t.last_seen = self.clock()
             return SAVE
         await self._change(turn_id, change)
+
+    @staticmethod
+    def _end_call(turn: Turn, call_id: str) -> bool:
+        """Take the call off the turn: False if the turn does not record it (its
+        claim lapsed), and then the call's outcome changes nothing. A call with no
+        id cannot be checked, and counts."""
+        if not call_id:
+            return True
+        if call_id not in turn.calls:
+            _trace("turn", request=call_id, user=turn.user, outcome="call_not_recorded")
+            return False
+        del turn.calls[call_id]
+        return True
 
     async def _forget(self, turn: Turn) -> bool:
         """Forget a turn read earlier, if no one changed it since: True for the one
@@ -1372,28 +2192,50 @@ class MemMachineHook(CustomLogger):
         return True
 
     def _turns(self) -> list:
-        """Every turn held, least recently used first, to read only (the in-memory
-        store only: the pending file, tests)."""
-        return self.store.view()
+        """Every turn held, least recently used first, to read only: the in-memory
+        store's (the pending file, tests); none with a shared store."""
+        view = getattr(self.store, "view", None)
+        return view() if view is not None else []
 
     @property
     def sessions(self) -> dict:
         """The in-memory store's turns by key, least recently used first (tests,
         debugging)."""
-        return {key: turn for turn in self.store.view() for key in turn.keys}
+        return {key: turn for turn in self._turns() for key in turn.keys}
 
     def start_search(self, turn: Turn, request_id) -> None:
         _trace("turn", request=request_id, user=turn.user, project=repr(turn.project) if turn.project else None,
                session=turn.session_id, client=turn.client)
-        self._searches[turn.id] = asyncio.ensure_future(self._search(turn, request_id))
+        task = asyncio.ensure_future(self._search(turn, request_id))
+        self._searches[turn.id] = task
+        # Once done, its outcome is in the turn (_search_done), for every worker.
+        task.add_done_callback(lambda _t, turn_id=turn.id: self._searches.get(turn_id) is _t
+                               and self._searches.pop(turn_id, None))
 
     async def _block(self, turn: Turn) -> Optional[str]:
         """The turn's memory block: from its search task, if this worker runs it, else
-        what its search left in the turn."""
+        what its search left in the turn. A search another worker runs is waited
+        for, until its lease lapses: it then counts as failed, for every request of
+        the turn, and its result, if it comes later, is not used (#1561)."""
         search = self._searches.get(turn.id)
         if search is not None:
             return await _search_result(search)
-        return turn.block if turn.search_state == "done" else None
+        while turn.search_state == "begun":
+            if self.clock() > turn.search_began + self.search_lease:
+                def lapse(t):
+                    if t.search_state != "begun":
+                        return None
+                    t.search_state, t.block = "done", None
+                    return SAVE
+                _log_error("search", "lease_lapsed", user=turn.user, project=turn.project or None,
+                           prompt_id=turn.prompt_id, seconds=self.search_lease)
+                turn, _ = await self._change(turn.id, lapse)
+                break
+            await asyncio.sleep(self.poll)
+            turn = await self.store.load(turn.id)
+            if turn is None:
+                return None
+        return turn.block if turn is not None and turn.search_state == "done" else None
 
     async def inject(self, turn: Turn, messages, index, data: dict, request_id=None) -> None:
         """Wait for the turn's search and insert its block at index, if the request
@@ -1499,18 +2341,64 @@ class MemMachineHook(CustomLogger):
         _log_error("backoff", "started" if self._failures == 1 else "extended",
                    failures=self._failures, seconds=wait)
 
-    async def _call(self, call):
-        """Await a call _may_call() let through and report its outcome."""
+    async def _call(self, call, gate: tuple = ("local", None)):
+        """Await a call _allow() (or _may_call()) let through and report its outcome."""
         try:
             result = await call
         except asyncio.CancelledError:
-            self._end_probe()               # no outcome: the backoff stays as it was
+            await self._report(gate, None, cancelled=True)  # no outcome: the backoff stays as it was
             raise
         except Exception as exc:
-            self._called(exc)
+            await self._report(gate, exc)
             raise
-        self._called(None)
+        await self._report(gate, None)
         return result
+
+    # The shared backoff (RedisBackoff), with a shared store. If Redis fails, this
+    # worker's own backoff above stands in.
+    async def _allow(self) -> Optional[tuple]:
+        """Whether a call to the platform may go now: a gate to pass to _call(), or
+        None."""
+        if self.backoff is not None:
+            token = uuid.uuid4().hex
+            try:
+                return ("shared", token) if await self.backoff.may_call(token) else None
+            except StateUnavailable:
+                pass
+        return ("local", None) if self._may_call() else None
+
+    async def _report(self, gate: tuple, exc: Optional[Exception], cancelled: bool = False) -> None:
+        if gate[0] == "shared":
+            try:
+                if cancelled:
+                    await self.backoff.release(gate[1])
+                else:
+                    await self.backoff.called(gate[1], exc)
+            except StateUnavailable:
+                pass
+            return
+        if cancelled:
+            self._end_probe()
+        else:
+            self._called(exc)
+
+    async def _wait_probe(self) -> bool:
+        """_await_probe(), for the shared backoff too."""
+        if self.backoff is not None:
+            try:
+                return await self.backoff.await_probe()
+            except StateUnavailable:
+                pass
+        return await self._await_probe()
+
+    async def _left(self) -> float:
+        """_backoff_left(), for the shared backoff too."""
+        if self.backoff is not None:
+            try:
+                return (await self.backoff.state())[0]
+            except StateUnavailable:
+                pass
+        return self._backoff_left()
 
     def _log_refusal(self, operation: str, name: str, status: int, key_id: str, ids: dict) -> None:
         """A named refusal, logged once per key, person, project and refusal."""
@@ -1527,7 +2415,8 @@ class MemMachineHook(CustomLogger):
         gives the turn its binding, and lets it be stored (Turn.pair)."""
         ids = dict(user=turn.user, project=turn.project or None, session=turn.session_id,
                    prompt_id=turn.prompt_id, request_id=request_id)
-        if not self._may_call():
+        gate = await self._allow()
+        if gate is None:
             # No memory for this turn, and no call: the platform is backed off.
             _trace("search", request=request_id, user=turn.user, outcome="backoff")
             await self._search_done(turn.id, None, None)
@@ -1535,7 +2424,7 @@ class MemMachineHook(CustomLogger):
         started = time.monotonic()
         try:
             resp, body = await self._call(asyncio.wait_for(self._post_search(turn, request_id),
-                                                           timeout=SEARCH_TIMEOUT))
+                                                           timeout=SEARCH_TIMEOUT), gate)
             content = body.get("content") if isinstance(body, dict) else None
             if not isinstance(content, dict):
                 raise ValueError("MemMachine search response has no content object")
@@ -1562,16 +2451,22 @@ class MemMachineHook(CustomLogger):
     async def _search_done(self, turn_id: str, binding: Optional[str], block: Optional[str]) -> None:
         """Write the search's outcome into the turn: its block, and, if it was served
         (`binding` not None), its binding, which lets the turn be stored (Turn.pair).
-        A turn already gone (swept, or dropped by the cap) is left so."""
+        A turn already gone (swept, or dropped by the cap) is left so, and so is one
+        whose search lease lapsed meanwhile (_block): the others went on without it."""
         if binding is not None:
             self._note_binding(binding)
 
         def change(t):
+            if t.search_state != "begun":
+                return None
             t.search_state, t.block = "done", block
             if binding is not None:
                 t.served, t.binding = True, binding
             return SAVE
-        await self._change(turn_id, change)
+        try:
+            await self._change(turn_id, change)
+        except StateUnavailable:
+            pass        # logged by the store; the requests waiting here still get the block
 
     def _note_binding(self, binding: str) -> None:
         """A served search's binding: an empty one is logged once."""
@@ -1617,6 +2512,8 @@ class MemMachineHook(CustomLogger):
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         try:
             await self._on_success(kwargs, response_obj)
+        except StateUnavailable:
+            _trace("turn", request=kwargs.get("litellm_call_id"), outcome="state_unavailable")
         except Exception as exc:
             _log_error("success", "bug", logging.ERROR, error_type=type(exc).__name__)
 
@@ -1634,6 +2531,8 @@ class MemMachineHook(CustomLogger):
             adapter = self._adapter(kwargs.get("call_type"), headers)
             if adapter is not None and _header(headers, H_DISABLE) != "1":
                 await adapter.on_failure(self, kwargs, headers)
+        except StateUnavailable:
+            _trace("turn", request=kwargs.get("litellm_call_id"), outcome="state_unavailable")
         except Exception as exc:
             _log_error("failure", "bug", logging.ERROR, error_type=type(exc).__name__)
 
@@ -1648,42 +2547,66 @@ class MemMachineHook(CustomLogger):
                 _log_error("store", "not_stored_search_not_served", user=turn.user,
                            project=turn.project or None, session=turn.session_id, prompt_id=turn.prompt_id)
             return
+        self._start_store(pair)
+
+    def _start_store(self, pair: Pair) -> None:
         task = asyncio.get_running_loop().create_task(self._store(pair))
         self.stores[task] = pair
         task.add_done_callback(self._store_done)
 
     def _store_done(self, task) -> None:
         if task.cancelled():
-            return  # the loop is going away: the pair stays in the pending file
+            # The loop is going away: the pair stays in the pending file, or its row
+            # in Postgres, which another worker resends once this one's heartbeat lapses.
+            return
         self.stores.pop(task, None)
         self._save_pending()
 
     async def _store(self, pair: Pair) -> None:
-        """Store a pair: resent with the same Idempotency-Key and body while its
+        """Send a pair (_send), then settle its record: forgotten once stored or
+        refused, dead letter once the retries are spent with its outcome unknown."""
+        outcome, reason = await self._send(pair)
+        if outcome == "dead":
+            await self._dead_letter(pair, reason)
+        elif self.pending_rows is not None and pair.idempotency_key:
+            if pair.idempotency_key in self._unrecorded:
+                self._unrecorded.discard(pair.idempotency_key)
+                return
+            try:
+                await self.pending_rows.done(pair)
+            except PendingUnavailable:
+                pass    # the row lapses and is resent with its key: the platform keeps one
+
+    async def _send(self, pair: Pair) -> tuple:
+        """Send a pair: resent with the same Idempotency-Key and body while its
         outcome is unknown (#1561, "Resending an add"), dropped on a named refusal,
         dead-lettered once the retries are spent with its outcome still unknown.
         An attempt is spent by a call, or by finding the platform backed off; one
         that finds another request probing waits for the probe's outcome first
-        (_await_probe), and goes if the probe found the platform well."""
+        (_await_probe), and goes if the probe found the platform well. Returns
+        (outcome, reason): stored, dropped, not_sent or dead."""
         ids = dict(user=pair.user, project=pair.project or None, session=pair.session_id,
                    prompt_id=pair.prompt_id)
         reason, wait = "unexpected", 0.0
         for attempt in range(STORE_RETRIES + 1):
             if attempt:
-                await self.sleep(max(wait, self._backoff_left()))
-            if not self._may_call() and not (await self._await_probe() and self._may_call()):
+                await self.sleep(max(wait, await self._left()))
+            gate = await self._allow()
+            if gate is None and await self._wait_probe():
+                gate = await self._allow()
+            if gate is None:
                 reason = "backoff"
                 _log_error("store", "backoff", attempt=attempt + 1, **ids)
                 wait = STORE_RETRY_DELAY * 2 ** attempt
                 continue
             if not pair.idempotency_key:
                 pair.idempotency_key, pair.first_sent = uuid.uuid4().hex, time.time()
-                self._save_pending()        # a restart resends it with this key
+                await self._record_first_send(pair)   # resent with this key after a restart
             try:
-                await self._call(self._post_store(pair))
+                await self._call(self._post_store(pair), gate)
                 _trace("store", request=pair.request_id, user=pair.user, status=200,
                        attempt=attempt + 1)
-                return
+                return "stored", ""
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
                 name = refusal_of(exc.response)
@@ -1701,7 +2624,7 @@ class MemMachineHook(CustomLogger):
                     self._log_refusal("store", name, status, "", ids)
                     _log_error("store", "dropped_" + name.replace("-", "_"), status=status,
                                unknown_before=attempt > 0 or None, **ids)
-                    return
+                    return "dropped", name
                 held = hold_seconds(exc.response)
                 if held is not None:
                     reason, wait = "held", held     # an earlier attempt still holds the key
@@ -1719,7 +2642,35 @@ class MemMachineHook(CustomLogger):
         if not pair.idempotency_key:
             # Never sent, as every attempt fell in a backoff: not remembered (#1561).
             _log_error("store", "dropped_not_sent", reason=reason, **ids)
+            return "not_sent", reason
+        return "dead", reason
+
+    async def _record_first_send(self, pair: Pair) -> None:
+        """Keep the pair with its key before it is first sent, so it is resent with
+        that key if this worker goes away: a row in Postgres, or the pending file."""
+        if self.pending_rows is None:
+            self._save_pending()
             return
+        try:
+            await self.pending_rows.add(pair)
+        except PendingUnavailable:
+            self._unrecorded.add(pair.idempotency_key)    # logged there; sent all the same
+
+    async def _dead_letter(self, pair: Pair, reason: str) -> None:
+        """The dead letter: the pair's row in Postgres, else the dead-letter file."""
+        if self.pending_rows is not None:
+            unrecorded = pair.idempotency_key in self._unrecorded
+            self._unrecorded.discard(pair.idempotency_key)
+            try:
+                if await self.pending_rows.dead(pair, reason, unrecorded=unrecorded):
+                    _log_error("store", "dead_lettered", logging.ERROR, count=1, where="postgres",
+                               table=self.pending_rows.table)
+                else:
+                    # Another worker took the row over (this one's heartbeat lapsed): it resends it.
+                    _log_error("store", "taken_over", user=pair.user, prompt_id=pair.prompt_id)
+                return
+            except PendingUnavailable:
+                pass
         self._write_dead_letter([pair], reason)
 
     async def _post_store(self, pair: Pair) -> None:
@@ -1744,40 +2695,162 @@ class MemMachineHook(CustomLogger):
 
     # ---------- idle turns, the cap, the pending file ----------
     def _start_sweeper(self) -> None:
+        interval = getattr(self.store, "heartbeat_interval", 0)
+        if interval > 0 and (self._heartbeat is None or self._heartbeat.done()):
+            self._heartbeat = asyncio.get_running_loop().create_task(self._heartbeat_loop(interval))
         if self.sweep_interval <= 0 or (self._sweeper is not None and not self._sweeper.done()):
             return
         self._sweeper = asyncio.get_running_loop().create_task(self._sweep_loop())
+
+    async def _heartbeat_loop(self, interval: float) -> None:
+        """A shared store's heartbeat: this worker runs, and Redis's time."""
+        while True:
+            try:
+                await self.store.heartbeat()
+            except StateUnavailable:
+                pass
+            except Exception as exc:
+                _log_error("heartbeat", "bug", logging.ERROR, error_type=type(exc).__name__)
+            await asyncio.sleep(interval)
 
     async def _sweep_loop(self) -> None:
         while True:
             await asyncio.sleep(self.sweep_interval)
             try:
                 await self.sweep()
+            except StateUnavailable:
+                pass
             except Exception as exc:
                 _log_error("sweep", "bug", logging.ERROR, error_type=type(exc).__name__)
 
     async def sweep(self) -> None:
         """Store and forget turns idle longer than MEMMACHINE_SESSION_IDLE: a held turn
-        is stored with its last reply rather than lost."""
+        is stored with its last reply rather than lost. A request whose worker is
+        gone (no heartbeat) keeps no turn open. Then resend stores whose sender is
+        gone (Postgres), and keep the limits. With a shared store one worker sweeps
+        each round, the one holding the sweep's lock; were two to sweep, the
+        versioned delete still lets one of them store each turn."""
+        if not await self.store.sweep_lock(0.9 * (self.sweep_interval or SWEEP_INTERVAL)):
+            return
         now = self.clock()
-        for turn in [t for t in await self.store.turns() if t.idle(now)]:
-            if await self._forget(turn):
+        turns = await self.store.idle_candidates(now - SESSION_IDLE)
+        alive = await self.store.alive({c[0] for t in turns for c in t.calls.values()})
+        for turn in turns:
+            if turn.idle(now, alive) and await self._forget(turn):
                 self._flush(turn)
+        if self.pending_rows is not None:
+            try:
+                await self._resend_lapsed()
+            except PendingUnavailable:
+                pass
+        await self._enforce_limits()
+
+    async def _resend_lapsed(self) -> None:
+        """Take over the stores whose sender is gone (no heartbeat), or has held one
+        past PostgresPending.OWNER_MAX, and send them again with the same key and
+        body (#1561, "Resending an add"). One first sent over IDEMPOTENCY_WINDOW ago
+        becomes dead letter instead: a resend could store it twice."""
+        rows = self.pending_rows
+        lapsed = await rows.lapsed()
+        if not lapsed:
+            return
+        alive = await self.store.alive({owner for _, owner, _ in lapsed})
+        for key, owner, held in lapsed:
+            if owner in alive and held < rows.OWNER_MAX:
+                continue
+            pair = await rows.take(key, owner)
+            if pair is None:
+                continue        # another worker took it
+            _log_error("store", "resent_lapsed", user=pair.user, project=pair.project or None,
+                       session=pair.session_id, prompt_id=pair.prompt_id,
+                       owner_running=owner in alive or None)
+            if time.time() - pair.first_sent > IDEMPOTENCY_WINDOW:
+                await self._dead_letter(pair, "past_idempotency_window")
+                continue
+            self._start_store(pair)
 
     async def _enforce_cap(self) -> None:
-        """Past MEMMACHINE_MAX_SESSIONS turns, store and forget the least recently used."""
-        turns = await self.store.turns()
-        while len(turns) > MAX_SESSIONS:
-            oldest = turns.pop(0)
-            if await self._forget(oldest):
-                self._flush(oldest)
+        """Past MEMMACHINE_MAX_SESSIONS turns, store and forget the least recently used
+        (when a turn opens; the sweep keeps the rest of the limits)."""
+        over = await self.store.count() - MAX_SESSIONS
+        for oldest in await self.store.oldest(over):
+            await self._drop(oldest, "total")
+
+    async def _drop(self, turn: Turn, limit: str) -> None:
+        """Store (if it has an answer) and forget a turn a limit leaves no room for.
+        Its later requests find no open turn (#1561, "Shared state")."""
+        if await self._forget(turn):
+            _log_error("turn", "dropped_for_limit", limit=limit, user=turn.user,
+                       project=turn.project or None, session=turn.session_id, prompt_id=turn.prompt_id)
+            self._flush(turn)
+
+    async def _limit_person(self, turn: Turn) -> None:
+        """When the person opens a turn: past their count or size, their oldest other
+        turns go first."""
+        usage = await self.store.person_usage(turn.user)
+        usage.setdefault(turn.id, turn.size())
+        count, size = len(usage), sum(usage.values())
+        if count <= MAX_SESSIONS_PER_PERSON and size <= MAX_STATE_BYTES_PER_PERSON:
+            return
+        others = [i for i in usage if i != turn.id]
+        found = await self.store.load_many(others)
+        gone = set(others) - {t.id for t in found}
+        if gone:
+            await self.store.forget_usage(turn.user, sorted(gone))
+            count -= len(gone)
+            size -= sum(usage[i] for i in gone)
+        for oldest in sorted(found, key=lambda t: t.last_seen):
+            if count <= MAX_SESSIONS_PER_PERSON and size <= MAX_STATE_BYTES_PER_PERSON:
+                break
+            await self._drop(oldest, "person")
+            count -= 1
+            size -= usage[oldest.id]
+
+    async def _enforce_limits(self) -> None:
+        """The sweep's part: in total, for each LiteLLM key and for each person, by
+        count and by size, the least recently used turns go first."""
+        rows = await self.store.usage()
+        count, size = len(rows), sum(r[1] for r in rows)
+        by_key, by_person = {}, {}
+        for i, (_, n, key_id, person) in enumerate(rows):
+            if i % 2000 == 1999:
+                await asyncio.sleep(0)      # tens of thousands of turns: let requests run between
+            k = by_key.setdefault(key_id, [0, 0])
+            k[0], k[1] = k[0] + 1, k[1] + n
+            p = by_person.setdefault(person, [0, 0])
+            p[0], p[1] = p[0] + 1, p[1] + n
+        drop = []
+        for i, (turn_id, n, key_id, person) in enumerate(rows):
+            if i % 2000 == 1999:
+                await asyncio.sleep(0)
+            k, p = by_key[key_id], by_person[person]
+            if count > MAX_SESSIONS or size > MAX_STATE_BYTES:
+                limit = "total"
+            elif key_id and (k[0] > MAX_SESSIONS_PER_KEY or k[1] > MAX_STATE_BYTES_PER_KEY):
+                limit = "key"
+            elif person and (p[0] > MAX_SESSIONS_PER_PERSON or p[1] > MAX_STATE_BYTES_PER_PERSON):
+                limit = "person"
+            else:
+                continue
+            drop.append((turn_id, limit))
+            count, size = count - 1, size - n
+            k[0], k[1], p[0], p[1] = k[0] - 1, k[1] - n, p[0] - 1, p[1] - n
+        if not drop:
+            return
+        turns = {t.id: t for t in await self.store.load_many([turn_id for turn_id, _ in drop])}
+        for turn_id, limit in drop:
+            if turn_id in turns:
+                await self._drop(turns[turn_id], limit)
 
     def _unsaved(self) -> list:
         held = [p for p in (t.pair() for t in self._turns()) if p is not None]
         return held + list(self.stores.values())
 
     def _save_pending(self) -> None:
-        """Write the pairs not yet stored to the pending file (atomically)."""
+        """Write the pairs not yet stored to the pending file (atomically). Not with
+        Postgres: a held turn is in Redis, and a store being sent has its row."""
+        if self.pending_rows is not None:
+            return
         try:
             pairs = self._unsaved()
             if not pairs:
@@ -1833,6 +2906,35 @@ memmachine_handler = MemMachineHook() if __name__ != "__main__" else None
 
 # ---------- dead-letter replay ----------
 
+async def _replay_one(client, pair: Pair, now) -> str:
+    """Resend one dead-letter pair: stored, dropped (refused by name), expired (first
+    sent past the Idempotency-Key's window), or failed (keep it). A pair never sent
+    gets its key now."""
+    if pair.idempotency_key and now() - pair.first_sent > IDEMPOTENCY_WINDOW:
+        return "expired"
+    if not pair.idempotency_key:
+        pair.idempotency_key, pair.first_sent = uuid.uuid4().hex, now()
+    try:
+        resp = await client.post(f"{BASE_URL}{API_PREFIX}/memories", json=pair.payload(),
+                                 headers=_store_headers(pair))
+        name = refusal_of(resp) if resp.is_error else None
+        if name is not None and name not in (UNAVAILABLE, PROJECT_BUSY):
+            return "dropped"
+        resp.raise_for_status()
+        return "stored"
+    except Exception:
+        return "failed"
+
+
+def _replay_logged(dropped: int, expired: int, old: int) -> None:
+    if dropped:
+        _log_error("replay", "dropped_refused", count=dropped)
+    if expired:
+        _log_error("replay", "dropped_past_idempotency_window", count=expired)
+    if old:
+        _log_error("replay", "dropped_old_format", count=old)
+
+
 async def replay_dead_letter(path: Path, transport=None, now=time.time) -> tuple:
     """Resend every pair in the file, each with its Idempotency-Key, so a pair an
     earlier attempt stored is not stored twice. Returns (stored, remaining, dropped).
@@ -1852,7 +2954,7 @@ async def replay_dead_letter(path: Path, transport=None, now=time.time) -> tuple
         os.replace(path, work)
     lines = [line for line in work.read_text(encoding="utf-8").splitlines() if line.strip()]
     remaining = []
-    stored = dropped = expired = old = 0
+    counts = dict(stored=0, dropped=0, expired=0, old=0)
     fields = Pair.__dataclass_fields__
     async with httpx.AsyncClient(transport=transport, timeout=STORE_TIMEOUT, verify=PLATFORM_TLS) as client:
         for line in lines:
@@ -1864,41 +2966,63 @@ async def replay_dead_letter(path: Path, transport=None, now=time.time) -> tuple
                 remaining.append(line)
                 continue
             if "binding" not in record or not pair.user:
-                old += 1
+                counts["old"] += 1
                 continue
-            if pair.idempotency_key and now() - pair.first_sent > IDEMPOTENCY_WINDOW:
-                expired += 1
-                continue
-            if not pair.idempotency_key:
-                pair.idempotency_key, pair.first_sent = uuid.uuid4().hex, now()
-            try:
-                resp = await client.post(f"{BASE_URL}{API_PREFIX}/memories", json=pair.payload(),
-                                         headers=_store_headers(pair))
-                name = refusal_of(resp) if resp.is_error else None
-                if name is not None and name not in (UNAVAILABLE, PROJECT_BUSY):
-                    dropped += 1
-                    continue
-                resp.raise_for_status()
-                stored += 1
-            except Exception:
+            outcome = await _replay_one(client, pair, now)
+            if outcome == "failed":
                 remaining.append(json.dumps({**record, **pair.__dict__}))
+            else:
+                counts[outcome] += 1
     if remaining:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write("".join(line + "\n" for line in remaining))
     work.unlink()
-    if dropped:
-        _log_error("replay", "dropped_refused", count=dropped)
-    if expired:
-        _log_error("replay", "dropped_past_idempotency_window", count=expired)
-    if old:
-        _log_error("replay", "dropped_old_format", count=old)
-    return stored, len(remaining), dropped + expired + old
+    _replay_logged(counts["dropped"], counts["expired"], counts["old"])
+    return counts["stored"], len(remaining), counts["dropped"] + counts["expired"] + counts["old"]
+
+
+async def replay_postgres(rows: PostgresPending, transport=None, now=time.time) -> tuple:
+    """The same for the dead letter in Postgres (MEMMACHINE_STATE=redis): a pair
+    stored or dropped leaves it; one that fails again stays, with its key. Returns
+    (stored, remaining, dropped). Run one replay at a time (two would send each
+    pair twice, with one key: the platform keeps one)."""
+    counts = dict(stored=0, dropped=0, expired=0, failed=0)
+    async with httpx.AsyncClient(transport=transport, timeout=STORE_TIMEOUT, verify=PLATFORM_TLS) as client:
+        for reason, pair in await rows.dead_letter():
+            outcome = await _replay_one(client, pair, now)
+            counts[outcome] += 1
+            if outcome == "failed":
+                await rows.keep_dead(pair, reason)
+            else:
+                await rows.forget_dead(pair)
+    _replay_logged(counts["dropped"], counts["expired"], 0)
+    return counts["stored"], counts["failed"], counts["dropped"] + counts["expired"]
+
+
+async def _replay_postgres_cli() -> tuple:
+    """The replay command's own connection to LiteLLM's database (DATABASE_URL),
+    through the Prisma client LiteLLM's install generated."""
+    url = os.environ.get("DATABASE_URL", "")
+    if not url:
+        sys.exit("MEMMACHINE_STATE=redis keeps the dead letter in LiteLLM's database: set DATABASE_URL")
+    from prisma import Prisma
+    db = Prisma(datasource={"url": url})
+    await db.connect()
+    try:
+        return await replay_postgres(PostgresPending(db=db, worker=lambda: f"replay-{socket.gethostname()}"))
+    finally:
+        await db.disconnect()
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] != "replay":
         sys.exit("usage: python memmachine_hook.py replay [dead-letter path]")
+    if STATE == "redis" and len(sys.argv) == 2:
+        done, left, dropped = asyncio.run(_replay_postgres_cli())
+        print(f"stored {done}, dropped {dropped} (refused by the platform, or first sent over 24 hours ago), "
+              f"{left} left in {PG_SCHEMA}.pending")
+        sys.exit(0)
     target = Path(sys.argv[2]) if len(sys.argv) > 2 else DEAD_LETTER
     if not target.is_file() and not target.with_name(target.name + ".replaying").is_file():
         sys.exit(f"no dead-letter file at {target}")

@@ -60,9 +60,12 @@ This follows MemMachine-Platform #1561 ("A turn").
 
 ### Where a turn is kept
 
-A turn is plain data (`Turn`) in a *turn store* (`hook.store`). Today that is `LocalTurnStore`: the turns in this worker's memory. A store in Redis behind the same methods, so that every LiteLLM worker and replica sees the same turns, is a follow-up change.
+A turn is plain data (`Turn`) in a *turn store* (`hook.store`). There are two, with the same methods (`MEMMACHINE_STATE`):
 
-The store finds a turn by any of its keys (the turn rule's key, Claude Code's prompt-id keys) or by its id. It always hands out a copy. Each turn has a version number:
+- `LocalTurnStore` (`local`, the default): the turns in this worker's memory. For one LiteLLM worker, and the unit tests.
+- `RedisTurnStore` (`redis`): the turns in Redis, so every LiteLLM worker and replica sees the same turns. Below, "Turns in Redis".
+
+The store finds a turn by any of its keys (the turn rule's key, Claude Code's prompt-id keys) under its person, or by its id. It always hands out a copy. Each turn has a version number:
 
 - To change a turn, the hook reads a copy, changes it, and writes it back (`MemMachineHook._change`).
 - The store writes it only if the version is still the one that was read. Then the version goes up by one.
@@ -70,11 +73,134 @@ The store finds a turn by any of its keys (the turn rule's key, Claude Code's pr
 - Ending a turn is such a write too (`delete`). So only one request can end a turn, and only that request stores it.
 - Opening a turn writes it only if no turn is under its key yet. If one is (a retry of the same opening), the request joins that turn: one search per turn.
 
-What a search finds is written into the turn when the search ends: the block, whether it was served, and its binding. The worker that runs the search hands the block to its own requests directly, as it waits for the search.
+What a search finds is written into the turn when the search ends: the block, whether it was served, and its binding. The worker that runs the search hands the block to its own requests directly, as it waits for the search. A request on another worker waits too: it reads the turn again every 50 ms until the search is done.
 
-A reply whose turn is gone does nothing. For example, a request still waiting when its turn was swept: it counts as ended at the sweep, so its late reply is not stored (#1561, "Where LiteLLM runs several workers").
+**A search's lease.** If the search is not done `MEMMACHINE_TIMEOUT` + 2 seconds after it began (its worker is stuck, or gone), the waiting request marks it failed in the turn (logged `search` `lease_lapsed`). The turn then gets no memory, is not stored (its search was not served), and the search's result, if it comes later, is not taken in. #1561: a search whose lease lapsed counts as failed, and is not sent again.
+
+**Each model call is recorded in the turn** (`Turn.calls`: LiteLLM's call id → the worker running it, and when it began). A reply or a failure is applied only while the turn still records its call; otherwise it changes nothing (traced `call_not_recorded`). For example, a request still waiting when its turn was swept counts as ended at the sweep, so its late reply is not stored (#1561, "Where LiteLLM runs several workers"). A request's pre-call and its success callback carry the same LiteLLM call id.
 
 What stays in each worker: `hook.calls` (LiteLLM's call id → the turn's id; a request's pre-call and its success callback run in the same process), the running search tasks, the stores being sent, and the "log once" sets.
+
+#### Turns in Redis
+
+`MEMMACHINE_STATE=redis`. The hook makes its own Redis client (`MEMMACHINE_REDIS_URL`); it may be the Redis LiteLLM uses.
+
+The keys. P is `MEMMACHINE_REDIS_PREFIX`, and `{tag}` is a hash of the person's email. Redis Cluster puts every key with the same `{tag}` on one node, so one script can change all of a person's keys at once.
+
+| Key | What it holds |
+|---|---|
+| `P:{tag}:t:<turn id>` | the turn: its version, and the turn as JSON |
+| `P:{tag}:k:<digest>` | a turn-rule or prompt-id key → the turn's id |
+| `P:{tag}:l:<digest>` | a background agent's tool-use id → the turn that launched it |
+| `P:{tag}:s:<turn id>` | the keys above that point to the turn (deleted with it) |
+| `P:{tag}:p` | the person's turns → their sizes (the person's limits) |
+| `P:turns` | every turn's id, by when it was last used (for the cap and the sweep) |
+| `P:meta` | every turn's size, LiteLLM key and person (the sweep's limits) |
+| `P:sweep` | the worker sweeping this round (a lock that lapses) |
+| `P:w:<worker id>` | a worker's heartbeat: it runs (30 s, renewed every 10 s) |
+| `P:backoff` | the backoff, shared by every worker |
+
+- **The scripts are generic.** Create a turn if its key is free; write it if its version is unchanged; delete it if unchanged; add a key. The turn rule itself stays in Python.
+- **Time** comes from Redis: each worker measures Redis's `TIME` with its heartbeat and times turns by it, so the pods' clocks do not matter.
+- **Every key expires** `MEMMACHINE_SESSION_IDLE` + `MEMMACHINE_REQUEST_MAX` + 10 minutes after the turn's last write. So Redis holds nothing for long if no worker sweeps.
+- **A gone worker.** A request's call counts as running only while its worker's heartbeat is there. A worker that was killed keeps no turn open: once the turn is idle, the sweep stores it (or forgets it) at once, without waiting `MEMMACHINE_REQUEST_MAX` more.
+- **The shared backoff.** One failure count, one end time and one probe for the whole cluster (#1561). A call that may go takes a token; only the probe's token ends the probe. Logged by the worker that saw the change (`backoff` `started`/`extended`/`ended`, `shared=True`).
+- **The index** (`P:turns`) is written when a turn opens, and then at most every 30 seconds per turn and worker. An entry a little old only makes the sweep look at a turn early: the sweep checks each turn itself.
+- **When Redis fails** or is slower than `MEMMACHINE_STATE_TIMEOUT` (0.25 s): the request goes on without memory, and what it would have changed is lost (its turn may then not be stored). After 3 failures in a row the hook stops asking Redis for 5 seconds. Logged once per outage: `state` `unavailable`, then `paused`, then `recovered`. The backoff falls back to the worker's own while Redis does not answer.
+- **Cost, measured on one machine** (a local Redis, the fake platform, 2026-12-09): a tool step of a turn is 4 round trips (2 in the pre-call: read the turn, write it back; 2 after the reply), about 0.9 ms of the pre-call with no other load (0.1 ms in memory). The first request of a turn adds the turn's creation, the backoff check and the search's outcome.
+
+#### Stores in Postgres
+
+With `MEMMACHINE_STATE=redis`, the stores being sent and the dead letter are rows in LiteLLM's own Postgres, shared by every worker. There is no pending file then. A turn waiting to end (a held turn) is in Redis.
+
+- **Where.** The table `pending` in a schema of the hook's own (`MEMMACHINE_POSTGRES_SCHEMA`, default `memmachine_hook`), never LiteLLM's `public`: LiteLLM's migrations drop tables they do not know in `public`.
+- **How it connects.** Through LiteLLM's `prisma_client`, on the writer (`writer_db`), with plain SQL. The hook adds nothing to LiteLLM's Prisma schema and needs no connection string of its own. It looks the client up on each call, because LiteLLM connects it after loading the hook and may replace it when it reconnects.
+- **Setup.** On its first call a worker makes the schema and the table if they are missing (with an advisory lock, so only one worker does it). If LiteLLM's database user may not create a schema, the DBA runs this first:
+
+  ```sql
+  CREATE SCHEMA memmachine_hook;
+  CREATE TABLE memmachine_hook.pending (
+    idempotency_key text PRIMARY KEY,
+    state text NOT NULL DEFAULT 'sending',   -- sending | dead
+    owner text NOT NULL,                     -- the worker sending it
+    claimed_at timestamptz NOT NULL DEFAULT now(),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    reason text,                             -- why it is dead letter
+    pair jsonb NOT NULL);                    -- the store: prompt, answer, key, binding, ...
+  CREATE INDEX pending_sending ON memmachine_hook.pending (claimed_at) WHERE state = 'sending';
+  ```
+
+- **A store's life.** Just before its first send, a store gets its Idempotency-Key, and the worker writes its row (`sending`, owner = the worker). Once the platform stores it, or refuses it by name, the worker deletes the row. If the retries run out with the outcome unknown, the row becomes `dead`: the dead letter. So a stored turn costs two writes.
+- **A worker that went away.** The sweep looks for `sending` rows older than 60 seconds. If the row's owner has no heartbeat in Redis, or has held the row more than 2 hours, the worker takes the row over and sends the store again with the same key and body. The platform keeps one copy. Taking over is a compare-and-set on the owner, so only one worker resends. A store first sent more than 24 hours ago is not resent: it becomes dead letter (`past_idempotency_window`). Logged `store` `resent_lapsed`.
+- **The worker that was too slow.** If the old owner was only cut off (for example from Redis) and finishes later, its delete and its dead-letter write match no row of its own, so it changes nothing (logged `store` `taken_over`).
+- **The dead letter.** `python memmachine_hook.py replay` with `MEMMACHINE_STATE=redis` and LiteLLM's `DATABASE_URL` reads the dead rows through LiteLLM's Prisma client, so run it where LiteLLM is installed, for example in its pod. A row stored or dropped leaves the table; a row that fails again stays, with its key. Run one replay at a time. `replay <path>` still replays a dead-letter file.
+- **When Postgres fails** (5 seconds per call): the store is sent anyway, just without a row, so a restart cannot resend it. If its retries then run out, it goes to the worker's dead-letter file (`MEMMACHINE_DEAD_LETTER`) instead. After 3 failures in a row the hook leaves Postgres alone for 30 seconds. Logged once per outage: `pending` `unavailable`, then `paused`, then `recovered`.
+- **What it holds.** The rows hold prompts and answers, as the dead-letter file does, now in LiteLLM's database. Its backups and access rights cover them.
+
+#### One sweep for the cluster, and the limits
+
+- **One sweeper a round.** Every worker tries each sweep interval (`MEMMACHINE_SESSION_IDLE` / 2, at most 60 s), but only the one that takes the lock in Redis (`P:sweep`) sweeps. The lock lapses after 0.9 of the interval, so if the sweeper is killed another worker takes over next round. The sweeper stores idle turns, resends stores whose sender is gone (Postgres), and keeps the limits. Before, every worker read the same idle turns each round; only one stored each, so the rest was wasted Redis traffic.
+- **What is limited** (#1561, "Shared state"): the turns under way, by count and by size, in total, for each LiteLLM key and for each person. A turn's size is its prompt, memory block and answer, plus 1 KB for the rest (`Turn.size`). Past a limit, the least recently used turns go first: stored if they have an answer, then dropped, logged `turn` `dropped_for_limit` with the limit's name (`person`, `key`, `total`). A dropped turn's later requests find no open turn.
+- **When each is checked.** The person's limits when they open a turn, so one person (or a forged Open WebUI user) never pushes out someone else's turns. The total count also when a turn opens. A key's limits and the total size at each sweep, so they can be passed for up to one sweep interval.
+- **The defaults are wide**, and with Redis they are for the whole cluster: 20,000 turns and 1 GB in total, half of that for one key, 50 turns and 20 MB for one person. With `local`: 1,000 turns and 256 MB. Open WebUI sends every user's requests on one key, so give its key enough room (`MEMMACHINE_MAX_SESSIONS_PER_KEY`, `MEMMACHINE_MAX_STATE_MB_PER_KEY`).
+- **Cost, measured** (20,000 turns of about 7 KB in a local Redis, LiteLLM 1.108.21's redis-py with hiredis, 2026-12-09): the sweeper's limit pass takes about 135 ms of one worker each round, and holds its event loop at most about 18 ms. The pass reads `P:turns` and `P:meta` 1,000 entries per call: one `HGETALL` of all 20,000 held Redis up for 14 ms. Opening a turn adds one read of the person's sizes (`HGETALL` of at most their turns, under 1 ms). `P:meta` and `P:turns` take about 2.8 MB each at 20,000 turns.
+
+#### Tested on a cluster
+
+Run on 2026-12-23, on this commit's code, with `MEMMACHINE_STATE=redis`:
+
+- **The cluster.** 3 LiteLLM 1.108.21 instances with 4 workers each (12 workers), as pods on one Kubernetes host. An ingress sent each request to the next instance, so the requests of one turn were spread over the instances: the worst case for the hook. One Redis 7.4 (also LiteLLM's own, nothing kept on disk), one Postgres 17.6 (LiteLLM's), and an installed MemMachine Platform.
+- **The load.** A generator sent Claude Code-shaped turns (one prompt, then 2 to 60 tool rounds, half of them streamed), each request on a new connection. A fake model behind LiteLLM answered after a fixed delay and recorded the memory block of every request. 9 real Claude Code sessions with a real model ran as well.
+- **The checks.** Each run was checked three ways: the hook's trace, the fake model's record, and the episodes the platform holds.
+
+In about 1,900 turns and 30,000 requests of the tests below, and in the scale runs after them, no turn was searched twice, stored twice or given another person's memory. No chat request failed because of memory.
+
+| Test | Load | Result |
+|---|---|---|
+| Many turns at once | 465 turns, 3,355 requests, up to 60 turns at once, 88 requests/s | One search and one store per turn, the same block on every request. About two thirds of the turns were stored by another instance than the one that opened them |
+| 2 workers killed (`kill -9`) | 120 turns | Every turn stored once. 1 request got a 502 from LiteLLM and was retried by the client |
+| An instance force-deleted | 150 turns | Every turn stored once. 1 request got a 502 |
+| Rolling restart of LiteLLM | 150 turns, 7,673 requests | Every turn stored once; 2 stores taken over from stopped workers, with no second copy. 52 requests got a 502 from instances being stopped (LiteLLM's shutdown, not the hook) and were retried |
+| Redis restarted | 180 turns | No request failed. 36 of the 39 turns under way lost their memory and were not stored. The hook recovered by itself in 6 s; the 131 later turns were clean |
+| LiteLLM's Postgres restarted | 180 turns | No request failed; every turn stored once. 4 rows stayed behind (known issue, below) |
+| The platform down for 59 s | 300 turns | No request failed or slowed. 4 calls reached the platform during the outage: one probe per pause (5, 10, 20, 40 s). Memory resumed 14 s after the platform was ready. 157 turns were not stored (below) |
+| A person's limit | 60 unfinished turns for one person | Exactly 10 dropped at the limit of 50; another person unaffected |
+| A background agent | 30 turns, the report 8 s later under a new prompt id | Held until the report, then stored once with the last answer |
+| Real Claude Code, real model | 9 sessions at once, with tool calls | 9 turns, 9 searches, 9 stores. Each person then recalled their own fact |
+
+**Cost.** With the fake model answering in 200 ms and 10 turns at once:
+
+| Request | Memory off | Memory on |
+|---|---|---|
+| A tool round (p50 / p95) | 240 / 256 ms | 242 / 259 ms |
+| The first request of a turn (p50 / p95) | 240 / 272 ms | 589 / 937 ms |
+
+A tool round carries only the shared state: about 2 ms. The first request of a turn also waits for the platform's search.
+
+**Scale.** 300 people, a turn of 6 to 14 tool rounds, the fake model answering in 0.5 s, the platform's API as 3 replicas:
+
+| Turns at once | New turns per second | Search p50 / p95 | Tool round p50 | Turns stored |
+|---|---|---|---|---|
+| 100 | 7.5 | 0.25 / 3.7 s | 548 ms | 600 of 600 |
+| 200 | 13.7 | 0.29 / 2.9 s | 612 ms | 1,188 of 1,200 |
+| 300 | 16.1 | 0.32 / 3.9 s | 941 ms | 1,753 of 1,800 |
+
+The search's p95 is the start of each run, when every turn opens in the same second.
+
+What the runs found:
+
+- **Known issue: a Postgres outage can leave `sending` rows behind.** 4 stores reached the platform at the moment Postgres went down, so their rows could not be deleted. The rows keep an owner whose heartbeat is there, so the sweep resends them only after 2 hours. The platform keeps one copy (the same Idempotency-Key), so nothing is stored twice; the rows are only late to go.
+- **Busy LiteLLM workers lose memory for some turns.** From 200 turns at once the 12 workers were the limit: each instance used up to 3.2 of its 4 worker cores. In a busy worker a Redis call can pass `MEMMACHINE_STATE_TIMEOUT` (0.25 s), and the turn then goes on without memory: 58 turns at 200 and 164 at 300 lost their memory part of the way, and 12 and 47 were not stored. Redis itself used 0.1 core. Add LiteLLM instances before that point. A longer `MEMMACHINE_STATE_TIMEOUT` was not tried.
+- **A slow platform starts the shared pause.** With the platform's API as one replica, its search was the limit from about 12 new turns per second. At 300 turns at once, 160 searches passed `MEMMACHINE_TIMEOUT` (10 s). Each timeout starts the pause for the whole cluster, so 284 of 1,800 turns got no memory and were not stored, and the pause started and ended many times a minute. Three API replicas removed it (the table above).
+- **A platform outage longer than about 30 s loses the turns begun in it.** Of the 157 turns not stored in the 59 s outage, 154 began during a pause and were never searched, so by design they were not stored (section 9, "The binding"). 2 stores were dropped unsent, and 1 became dead letter in Postgres, which `replay` then stored. 27 other stores got through on a retry.
+- **A Redis restart loses the turns under way** when Redis keeps nothing on disk, as here. The chats go on.
+
+Not tested:
+
+- Redis Cluster and Redis Sentinel.
+- A slow Redis (only a restart).
+- Open WebUI under load. Its path was checked request by request only.
+- More than one host, and a real model under load.
 
 ## 1. Reasoning models can return no answer
 
@@ -218,7 +344,7 @@ A *backoff* is a pause. When the platform seems to be down, the hook stops calli
 - A refusal by name never starts a pause. It means the platform is up and said no to one person.
 - A store that comes during a pause waits for it to end. If the store is never sent at all, it is dropped (`dropped_not_sent`).
 
-Each LiteLLM worker process has its own pause for now. Sharing it between workers is a follow-up change.
+With `MEMMACHINE_STATE=local` each LiteLLM worker process has its own pause. With `redis` the pause is shared by every worker ("Turns in Redis", above).
 
 #### A store's retries and the probe
 
@@ -254,6 +380,7 @@ The fix is an `Idempotency-Key`: a random ID the hook puts in the header of each
 
 - **The dead-letter file** (`MEMMACHINE_DEAD_LETTER`) holds stores that still failed after all retries, with their keys. It contains prompts and answers, so it is created with mode 0600. Run `python memmachine_hook.py replay` to send them again. Replay drops a store the platform refuses by name, one first sent more than 24 hours ago, and one written before the hook spoke #1561's interface (it has no `binding` field, and named the person another way).
 - **The pending file** (`<dead-letter>.pending`) holds stores that are not done yet: waiting for the turn to end, or being retried. LiteLLM does not run shutdown hooks when it stops, so this file is what saves them. At startup, the hook moves them into the dead-letter file.
+- With `MEMMACHINE_STATE=redis`, both are rows in Postgres instead ("Stores in Postgres", above). The dead-letter file is then only the fallback while Postgres does not answer.
 
 ### What is logged
 
@@ -298,5 +425,5 @@ The key itself: `MEMMACHINE_API_KEY`, or `MEMMACHINE_API_KEY_FILE`, which the ho
 - **Team projects only from Claude Code, by a repository's header.** Open WebUI and other clients always use personal memory. How a request chooses a team project is still open in #1561 (the key, a model alias, or a header), so this may change.
 - **Stores happen after the answer.** If the model call fails, nothing is stored.
 - **A failed store never reaches the person.** The answer has already been sent. The hook retries the store and then keeps it in the dead-letter file (section 8). There is no alert yet.
-- **One LiteLLM worker for now.** The turns are in each worker's memory (`LocalTurnStore`), and so are the backoff and the pending file. With several workers or replicas, the requests of one turn can reach different workers: then the turn gets no memory part of the way and is often not stored. Sharing all of it through Redis and Postgres is a follow-up change.
+- **One LiteLLM worker by default.** By default the turns are in each worker's memory (`LocalTurnStore`), and so are the backoff and the pending file. With several workers or replicas, the requests of one turn can reach different workers: then the turn gets no memory part of the way and is often not stored. `MEMMACHINE_STATE=redis` shares the turns and the backoff through Redis, and the stores being sent and the dead letter through Postgres; one worker sweeps for the cluster. "Tested on a cluster" above says what was run, what it found and what is not tested.
 - **Streaming works.** The hook stores after the stream ends. Adding the block before the call is the same as without streaming.
