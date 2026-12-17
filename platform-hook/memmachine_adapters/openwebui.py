@@ -171,6 +171,7 @@ class OpenWebUIAdapter(core.Adapter):
     async def on_failure(self, hook, kwargs, headers) -> None:
         # The call keeps its place (hook.finished_call): a retry or a fallback that
         # then succeeds comes under the same call id, and is stored.
-        turn_id, _ = hook.finished_call(kwargs.get("litellm_call_id"), failed=True)
+        call_id = kwargs.get("litellm_call_id")
+        turn_id, _ = hook.finished_call(call_id, failed=True)
         if turn_id is not None:
-            await hook.request_failed(turn_id)
+            await hook.request_failed(turn_id, call_id)

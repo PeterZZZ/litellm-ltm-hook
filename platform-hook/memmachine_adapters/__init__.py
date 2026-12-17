@@ -13,18 +13,20 @@ them make one turn for its frontend. It subclasses memmachine_hook.Adapter:
   pre_call(hook, key, data, headers)        before the model call. Most adapters
                               call hook.identity() and then hook.turn_request(), the
                               general turn rule. One with a rule of its own (Claude
-                              Code's prompt id) uses hook.store.get() to find a turn
-                              by its own key, hook.new_turn(), hook.open_turn(),
-                              hook.store.alias(), hook.attach() and hook.inject()
-  on_success(hook, kwargs, response, headers)  after it: hook.reply(turn id, response)
-                              for the request's turn (hook.calls: LiteLLM's call id ->
-                              the turn's id)
-  on_failure(hook, kwargs, headers)          hook.request_failed(turn id)
+                              Code's prompt id) uses hook.store.get(person, key) to
+                              find a turn by its own key, hook.new_turn(),
+                              hook.open_turn(), hook.store.alias(), hook.attach()
+                              (which returns the turn as written) and hook.inject()
+  on_success(hook, kwargs, response, headers)  after it: hook.reply(turn id, response,
+                              call id) for the request's turn (hook.calls: LiteLLM's
+                              call id -> the turn's id)
+  on_failure(hook, kwargs, headers)          hook.request_failed(turn id, call id)
 
 pre_call, on_success and on_failure are coroutines. A turn is plain data in the
 turn store (hook.store): an adapter reads copies and changes a turn only through
 the hook's methods, which write it back only if no other request wrote it since
-(DEV.md, "Where a turn is kept").
+(DEV.md, "Where a turn is kept"). The turn records each call hook.attach()
+attached; a reply or failure for a call it no longer records changes nothing.
 
 A request naming an adapter (`x-memmachine-client`, on one of its call types)
 goes to it; otherwise the first adapter in memmachine_hook.default_adapters()
