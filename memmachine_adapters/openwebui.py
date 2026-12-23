@@ -92,6 +92,7 @@ class OpenWebUIAdapter(core.Adapter):
             await hook.reply(turn_id, response_obj, call_id)
 
     async def on_failure(self, hook, kwargs, headers) -> None:
-        turn_id = hook.calls.pop(kwargs.get("litellm_call_id"), None)
+        call_id = kwargs.get("litellm_call_id")
+        turn_id = hook.calls.pop(call_id, None)
         if turn_id is not None:
-            await hook.request_failed(turn_id)
+            await hook.request_failed(turn_id, call_id)

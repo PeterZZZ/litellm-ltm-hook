@@ -95,7 +95,7 @@ docker compose up -d
 docker logs -f <litellm-container>   # look for "Initialized Callbacks" with MemMachineHook
 ```
 
-> **Run LiteLLM with one worker, as one instance, for now.** The hook keeps each turn in its worker's memory. With several workers or replicas, the requests of one turn can reach different workers, and the turn then gets no memory part of the way and is often not stored. Sharing turns through Redis and Postgres, for clusters, is a follow-up change (DEV.md, "Where a turn is kept").
+> **Several workers or instances need `MEMMACHINE_STATE=redis`.** By default (`local`) the hook keeps each turn in its worker's memory, which is right only for one LiteLLM worker, as one instance. With several workers or replicas on `local`, the requests of one turn can reach different workers, and the turn then gets no memory part of the way and is often not stored. `MEMMACHINE_STATE=redis` shares the turns and the backoff through Redis, and keeps the stores being sent and the dead letter in LiteLLM's own Postgres. One worker sweeps for the whole cluster, and what the hook keeps is limited per person, per key and in total. It was run on 3 LiteLLM instances with 4 workers each; Redis Cluster and Redis Sentinel are not tested (DEV.md, "Where a turn is kept" and "Tested on a cluster").
 
 ## Environment variables
 
@@ -126,8 +126,19 @@ Every setting the hook reads. A `.env` next to `memmachine_hook.py` is read too;
 | `MEMMACHINE_STORE_TYPES` | `episodic` | The same values, for stores. Semantic memory stays off: MemMachine adds org-level semantic sets to every project |
 | `MEMMACHINE_SESSION_IDLE` | `1800` | Seconds before an idle turn is stored and forgotten |
 | `MEMMACHINE_REQUEST_MAX` | `600` | Seconds a model request may keep its turn past idle |
-| `MEMMACHINE_MAX_SESSIONS` | `1000` | Turns held at once; the oldest is stored and dropped past it |
-| `MEMMACHINE_DEAD_LETTER` | `dead-letter.jsonl` next to the hook | Stores whose outcome is still unknown after their retries (prompts and answers, mode 0600), resent by `python memmachine_hook.py replay [path]`; `<path>.pending` holds stores not yet done, across a restart |
+| `MEMMACHINE_MAX_SESSIONS` | `1000`; `20000` with `MEMMACHINE_STATE=redis` | Turns under way at once, in total (with Redis, for the whole cluster); past it the least recently used is stored (if it has an answer) and dropped |
+| `MEMMACHINE_MAX_STATE_MB` | `256`; `1024` with Redis | The same by size: each turn's prompt, memory block and answer, plus 1 KB |
+| `MEMMACHINE_MAX_SESSIONS_PER_KEY` | half of `MEMMACHINE_MAX_SESSIONS` | Turns under way for one LiteLLM key. Open WebUI sends every user on one key: give it room. Kept by the sweep, so it can be passed for one sweep interval |
+| `MEMMACHINE_MAX_STATE_MB_PER_KEY` | half of `MEMMACHINE_MAX_STATE_MB` | The same by size |
+| `MEMMACHINE_MAX_SESSIONS_PER_PERSON` | `50` | Turns under way for one person; past it, their own oldest goes, never someone else's |
+| `MEMMACHINE_MAX_STATE_MB_PER_PERSON` | `20` | The same by size |
+| `MEMMACHINE_DEAD_LETTER` | `dead-letter.jsonl` next to the hook | Stores whose outcome is still unknown after their retries (prompts and answers, mode 0600), resent by `python memmachine_hook.py replay [path]`; `<path>.pending` holds stores not yet done, across a restart. With `MEMMACHINE_STATE=redis` both are in Postgres instead, and this file is only the fallback while Postgres does not answer |
+| `MEMMACHINE_STATE` | `local` | Where the turns are kept. `local`: in this worker's memory, for one LiteLLM worker. `redis`: in Redis, shared by every worker and instance, with the backoff; the stores being sent and the dead letter in LiteLLM's Postgres (DEV.md, "Tested on a cluster") |
+| `MEMMACHINE_REDIS_URL` | `redis://localhost:6379/0` | With `MEMMACHINE_STATE=redis`: the Redis to use (`rediss://` for TLS; a password goes in the URL). It may be the Redis LiteLLM uses; the hook's keys start with the prefix below |
+| `MEMMACHINE_REDIS_PREFIX` | `memmachine-hook` | The start of every key the hook writes in Redis |
+| `MEMMACHINE_REDIS_CLUSTER` | `0` | `1` for Redis Cluster. Each script touches only one person's keys (one hash tag). Not tested on a cluster yet |
+| `MEMMACHINE_POSTGRES_SCHEMA` | `memmachine_hook` | With `MEMMACHINE_STATE=redis`: the schema in LiteLLM's own Postgres (through its `prisma_client`) for the stores being sent and the dead letter. Made on first use if the database user may; else make it first (DEV.md, "Stores in Postgres"). Replay those with `DATABASE_URL` set: `python memmachine_hook.py replay` |
+| `MEMMACHINE_STATE_TIMEOUT` | `0.25` | Seconds one Redis call may take. A request whose call fails or is late goes on without memory; after 3 failures in a row the hook stops asking Redis for 5 seconds. Logged once per outage (`state` `unavailable`, `paused`, `recovered`) |
 | `MEMMACHINE_TRACE` | `1` | One line per memory step (turn, search, store) on stderr, ids only, with LiteLLM's request id, which the hook sends the Platform as `X-Request-Id` so its audit log joins on it |
 
 ## The model's input limit

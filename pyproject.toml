@@ -14,5 +14,13 @@ dependencies = [
     "litellm",
     # Open WebUI's signed user token (HS256), checked in memmachine_hook.openwebui_user.
     "pyjwt",
+    # The shared turn store (MEMMACHINE_STATE=redis). LiteLLM v1.108.21's image
+    # ships redis-py 5.3.1 (with hiredis); the hook uses the one LiteLLM has.
+    "redis>=5.0,<6",
     "pytest",
 ]
+
+[dependency-groups]
+# Tests only: test_postgres_pending.py talks to its Postgres through asyncpg (the
+# hook itself goes through LiteLLM's prisma_client and imports neither).
+dev = ["asyncpg"]

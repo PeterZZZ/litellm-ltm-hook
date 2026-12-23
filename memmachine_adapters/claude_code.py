@@ -83,7 +83,7 @@ class ClaudeCodeAdapter(core.Adapter):
             return
 
         key = self._key(getattr(user_api_key_dict, "token", None), headers)
-        turn = await hook.store.get(key)
+        turn = await hook.store.get(ident.person, key)
         kind, last = core.last_message(messages)
         if turn is None:
             if kind == core.NOTICE:
@@ -107,28 +107,28 @@ class ClaudeCodeAdapter(core.Adapter):
                 return
         elif kind == core.NOTICE:
             await hook.mark_reported(ident.person, core.reported_launches(messages[last]))
-        await hook.attach(turn, call_id)
-        await hook.inject(turn, messages, hook.block_index(turn, messages), data, request_id=call_id)
+        turn = await hook.attach(turn, call_id)
+        if turn is not None:
+            await hook.inject(turn, messages, hook.block_index(turn, messages), data, request_id=call_id)
 
-    async def _turn_id(self, hook, kwargs, headers):
-        """The id of the turn a finished request belongs to, or None."""
+    @staticmethod
+    def _turn_id(hook, kwargs, headers):
+        """The id of the turn a finished request belongs to, or None: the turn its
+        pre-call attached it to, in this worker (hook.calls). A request the pre-call
+        did not attach is no call of any turn (the turn records its calls)."""
         request_class = core._header(headers, H_CLASS)
         if request_class and request_class != "main":
             return None
         if not core._in_scope(core.request_model(kwargs)):
             return None
-        turn_id = hook.calls.pop(kwargs.get("litellm_call_id"), None)
-        if turn_id is None and request_class and core._header(headers, H_PROMPT):
-            turn = await hook.store.get(self._key(core.request_meta(kwargs).get("user_api_key_hash"), headers))
-            turn_id = turn.id if turn is not None else None
-        return turn_id
+        return hook.calls.pop(kwargs.get("litellm_call_id"), None)
 
     async def on_success(self, hook, kwargs, response_obj, headers) -> None:
-        turn_id = await self._turn_id(hook, kwargs, headers)
+        turn_id = self._turn_id(hook, kwargs, headers)
         if turn_id is not None:
             await hook.reply(turn_id, response_obj, kwargs.get("litellm_call_id"))
 
     async def on_failure(self, hook, kwargs, headers) -> None:
-        turn_id = await self._turn_id(hook, kwargs, headers)
+        turn_id = self._turn_id(hook, kwargs, headers)
         if turn_id is not None:
-            await hook.request_failed(turn_id)
+            await hook.request_failed(turn_id, kwargs.get("litellm_call_id"))
