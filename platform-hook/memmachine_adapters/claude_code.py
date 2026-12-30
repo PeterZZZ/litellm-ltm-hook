@@ -122,7 +122,7 @@ class ClaudeCodeAdapter(core.Adapter):
             return
 
         key = self._key(ident, headers, project)
-        turn = await hook.store.get(key)
+        turn = await hook.store.get(ident.person, key)
         kind, last = core.last_message(messages)
         if turn is not None and turn.user != ident.person:
             # Never another person's turn, whatever the key says.
@@ -150,45 +150,29 @@ class ClaudeCodeAdapter(core.Adapter):
                 return
         elif kind is not None:
             await hook.continued(turn, kind, messages, last)
-        await hook.attach(turn, call_id)
-        await hook.inject(turn, messages, hook.block_index(turn, messages), data, request_id=call_id)
+        turn = await hook.attach(turn, call_id)
+        if turn is not None:
+            await hook.inject(turn, messages, hook.block_index(turn, messages), data, request_id=call_id)
 
-    async def _turn_id(self, hook, kwargs, headers, failed=False):
+    @staticmethod
+    def _turn_id(hook, kwargs, headers, failed=False):
         """(the id of the turn a finished request belongs to, or None; whether the
-        request still counts as running in it: hook.finished_call)."""
+        request still counts as running in it: hook.finished_call). The turn is the
+        one its pre-call attached it to, in this worker (hook.calls), where the model
+        was checked: the reply may come from a fallback model of any name. A request
+        the pre-call did not attach is no call of any turn (the turn records its
+        calls)."""
         request_class = core._header(headers, H_CLASS)
         if request_class and request_class != "main":
             return None, False
-        call_id = kwargs.get("litellm_call_id")
-        known = bool(call_id) and call_id in hook.calls
-        turn_id, running = hook.finished_call(call_id, failed)
-        if known or not (request_class and core._header(headers, H_PROMPT)):
-            # The request's pre-call found its turn, and checked the model then: the
-            # reply may come from a fallback model of any name.
-            return turn_id, running
-        # No pre-call of this request is known here: find the turn by its key, for
-        # the model the client asked for.
-        params = kwargs.get("litellm_params") or {}
-        body = (params.get("proxy_server_request") or {}).get("body")
-        asked = body.get("model") if isinstance(body, dict) else None
-        if not (core._in_scope(asked) or core._in_scope(core.request_model(kwargs))):
-            return None, False
-        ident = hook.finished_identity(kwargs, headers)
-        try:
-            project = core.requested_project(headers)
-        except core.NoMemory:
-            return None, False
-        turn = await hook.store.get(self._key(ident, headers, project)) if ident is not None else None
-        if turn is None or turn.user != ident.person:
-            return None, False
-        return turn.id, True
+        return hook.finished_call(kwargs.get("litellm_call_id"), failed)
 
     async def on_success(self, hook, kwargs, response_obj, headers) -> None:
-        turn_id, running = await self._turn_id(hook, kwargs, headers)
+        turn_id, running = self._turn_id(hook, kwargs, headers)
         if turn_id is not None:
             await hook.reply(turn_id, response_obj, kwargs.get("litellm_call_id"), running=running)
 
     async def on_failure(self, hook, kwargs, headers) -> None:
-        turn_id, _ = await self._turn_id(hook, kwargs, headers, failed=True)
+        turn_id, _ = self._turn_id(hook, kwargs, headers, failed=True)
         if turn_id is not None:
-            await hook.request_failed(turn_id)
+            await hook.request_failed(turn_id, kwargs.get("litellm_call_id"))
